@@ -959,14 +959,34 @@ fn main() {
     }
     let exit_request = has("--exit");
     unsafe {
-        let _mutex = CreateMutexW(null(), 0, wide("Local\\Limitbar.SingleInstance").as_ptr());
+        let mut mutex = CreateMutexW(null(), 0, wide("Local\\Limitbar.SingleInstance").as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS || exit_request {
-            let host = FindWindowW(wide(HOST_CLASS).as_ptr(), null());
-            if !host.is_null() {
-                PostMessageW(host, if exit_request { WM_CLOSE } else { WM_APP_REFRESH }, 0, 0);
+            sys::signal_window_any_desktop(HOST_CLASS, if exit_request { WM_CLOSE } else { WM_APP_REFRESH });
+            if !mutex.is_null() {
+                CloseHandle(mutex);
             }
             return;
         }
+        // If started from a hidden or sandbox desktop (such as an agent exebox desktop)
+        // while the taskbar runs on WinSta0\Default, release the single-instance mutex
+        // and re-launch on WinSta0\Default so the widget can dock into Shell_TrayWnd.
+        if FindWindowW(wide("Shell_TrayWnd").as_ptr(), null()).is_null() && !sys::on_default_desktop() && sys::default_desktop_has_taskbar()
+        {
+            if !mutex.is_null() {
+                CloseHandle(mutex);
+            }
+            if sys::relaunch_on_default_desktop() {
+                return;
+            }
+            mutex = CreateMutexW(null(), 0, wide("Local\\Limitbar.SingleInstance").as_ptr());
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if !mutex.is_null() {
+                    CloseHandle(mutex);
+                }
+                return;
+            }
+        }
+        let _mutex = mutex;
 
         let hinst = GetModuleHandleW(null()) as HINSTANCE;
         let icc = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_WIN95_CLASSES };
