@@ -93,13 +93,14 @@ and, usually, a reset time. Each has a key:
 |---|---|---|
 | `five_hour` | `5h` | Claude, Codex (plans with a 5-hour window; not Claude Ultra) |
 | `daily` | `day` | Grok (when the server reports a daily period) |
-| `weekly` | `wk` | Claude, Codex, Grok |
+| `weekly` | `wk` | Claude, Codex, Grok, Antigravity (Gemini weekly pool) |
 | `fable` | `fab` | Claude: the share of the weekly limit Fable models may use (half of it on Max and Ultra), percent of that share used |
 | `monthly` | `mo` | Grok (when the server reports a monthly period) |
 | `auto` | `cur` | Cursor: Cursor models (Auto + Composer) |
 | `api` | `api` | Cursor: other models (named third-party models) |
-| `gemini` | `gem` | Antigravity: Gemini models (5-hour pool) |
+| `gemini` | `5h` | Antigravity: Gemini models (5-hour pool) |
 | `partner` | `3p` | Antigravity: Claude and GPT-OSS models (5-hour pool) |
+| `partner_weekly` | `3pw` | Antigravity: Claude and GPT-OSS models (weekly pool) |
 | `cpu` | `cpu` | System: processor time |
 | `memory` | `mem` | System: memory in use |
 | `gpu` | `gpu` | System: busiest GPU engine |
@@ -119,7 +120,8 @@ Custom providers use whatever keys they define.
 
 Built-ins default to their usual rows (Claude: `5h`, while the plan has a
 5-hour window, `wk`, and `fab` where the plan includes Fable; Codex: `wk`;
-Grok: its credit period; Cursor: `cur` and `api`; system: `cpu`, `mem` and
+Grok: its credit period; Cursor: `cur` and `api`; Antigravity: `wk`, `5h`, and
+`3p`; system: `cpu`, `mem` and
 `gpu`). `http` sources default to
 their `windows`; `command` and `file` sources without `bars` draw the first
 three windows they report.

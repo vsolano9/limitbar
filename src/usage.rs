@@ -26,6 +26,8 @@ pub const CURSOR_API: &str = "api";
 pub const AG_GEMINI: &str = "gemini";
 /// Antigravity's partner models pool: Claude, GPT-OSS (5-hour).
 pub const AG_PARTNER: &str = "partner";
+/// Antigravity's partner models pool: Claude, GPT-OSS (weekly).
+pub const AG_PARTNER_WEEKLY: &str = "partner_weekly";
 
 /// Well-known keys: short tag drawn beside the bar and the full name used in
 /// the tooltip, in tooltip order. Any other key is shown as reported.
@@ -37,8 +39,9 @@ const NAMES: &[(&str, &str, &str)] = &[
     (MONTHLY, "mo", "Monthly"),
     (CURSOR_AUTO, "cur", "Cursor models (Auto + Composer)"),
     (CURSOR_API, "api", "Other models (API)"),
-    (AG_GEMINI, "gem", "Gemini models (5-hour)"),
+    (AG_GEMINI, "5h", "Gemini models (5-hour)"),
     (AG_PARTNER, "3p", "Claude and GPT-OSS models (5-hour)"),
+    (AG_PARTNER_WEEKLY, "3pw", "Claude and GPT-OSS models (weekly)"),
     (system::CPU, "cpu", "CPU"),
     (system::MEMORY, "mem", "Memory"),
     (system::GPU, "gpu", "GPU"),

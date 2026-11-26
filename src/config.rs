@@ -90,7 +90,7 @@ impl Builtin {
             Builtin::Codex => &[(&[WEEKLY], false)],
             Builtin::Grok => &[(&[WEEKLY, MONTHLY, DAILY], false)],
             Builtin::Cursor => &[(&[CURSOR_AUTO], false), (&[CURSOR_API], false)],
-            Builtin::Antigravity => &[(&[AG_GEMINI], false), (&[AG_PARTNER], true)],
+            Builtin::Antigravity => &[(&[WEEKLY], true), (&[AG_GEMINI], false), (&[AG_PARTNER], true)],
         }
     }
 
