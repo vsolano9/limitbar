@@ -164,6 +164,11 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         let project = read_project_id(&cand.project_dir, &fallback_dir);
         let body = project.map_or_else(|| serde_json::json!({}), |p| serde_json::json!({ "project": p }));
         let models = json_body(call("fetchAvailableModels", &body), IDLE);
+        // A 429 here backs off the whole source, as on the summary GET: the
+        // summary alone may be the suspect untouched 0% this read exists to correct.
+        if let Err(Outcome::Limited(until)) = models {
+            return Err(Outcome::Limited(until));
+        }
         let pools = models.as_ref().ok().and_then(|v| parse_models(v, at));
 
         let mut r = match merge_quota(quota, pools, at) {
