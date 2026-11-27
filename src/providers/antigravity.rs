@@ -11,10 +11,13 @@
 //! Each uses the same JSON (`token.access_token`, `token.expiry`, `id_token_email`).
 //! The project comes from `<profile>\cache\default_project_id.txt` or
 //! `<dir>\antigravity-cli\cache\default_project_id.txt` when present.
-//! Endpoints: primary `GET aicode.googleapis.com/v1alpha:fetchQuotaStatus`
-//! (group weekly + 5-hour summary buckets and per-model 5-hour reset times),
-//! fallback `POST daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
-//! (5-hour pools only), and plan from `v1internal:loadCodeAssist` (`paidTier.name`).
+//! Endpoints, both read on every check: `GET aicode.googleapis.com/v1alpha:fetchQuotaStatus`
+//! (group weekly + 5-hour summary buckets and per-model 5-hour reset times) and
+//! `POST daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
+//! (live 5-hour pools; the summary can report an untouched 0% 5-hour window
+//! while these count real usage). Weekly windows come from the summary, each
+//! 5-hour pool from whichever reports more usage, and either one alone when the
+//! other fails. Plan from `v1internal:loadCodeAssist` (`paidTier.name`).
 //! Undocumented: every field is optional.
 
 use std::path::{Path, PathBuf};
@@ -143,31 +146,36 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         let call =
             |method: &str, body: &Value| http.post(HOST, &format!("/v1internal:{method}"), &post_headers, body.to_string().as_bytes());
 
-        let reading = match http.get(AICODE_HOST, QUOTA_STATUS_PATH, &get_headers) {
-            Err(err) => return Err(Outcome::Failed(err)),
+        let at = now();
+        // A transport error or unexpected status leaves only the per-model pools below.
+        let quota = match http.get(AICODE_HOST, QUOTA_STATUS_PATH, &get_headers) {
             Ok(resp) if resp.status == 401 => {
                 last_idle = Some(Outcome::Idle(IDLE.into()));
                 continue;
             }
             Ok(resp) if resp.status == 429 => return Err(super::limited(resp.retry_after)),
-            Ok(resp) if resp.status == 200 => serde_json::from_slice::<Value>(&resp.body).ok().and_then(|v| parse_quota_status(&v, now())),
-            Ok(_) => None,
+            Ok(resp) if resp.status == 200 => serde_json::from_slice::<Value>(&resp.body).ok().and_then(|v| parse_quota_status(&v, at)),
+            _ => None,
         };
 
-        let mut r = if let Some(r) = reading {
-            r
-        } else {
-            let project = read_project_id(&cand.project_dir, &fallback_dir);
-            let body = project.map_or_else(|| serde_json::json!({}), |p| serde_json::json!({ "project": p }));
-            let v = match json_body(call("fetchAvailableModels", &body), IDLE) {
-                Ok(v) => v,
+        // Always read the per-model pools too: the summary can report an
+        // untouched 5-hour window (0% with a sliding reset) while these count
+        // the live usage with its real reset.
+        let project = read_project_id(&cand.project_dir, &fallback_dir);
+        let body = project.map_or_else(|| serde_json::json!({}), |p| serde_json::json!({ "project": p }));
+        let models = json_body(call("fetchAvailableModels", &body), IDLE);
+        let pools = models.as_ref().ok().and_then(|v| parse_models(v, at));
+
+        let mut r = match merge_quota(quota, pools, at) {
+            Some(r) => r,
+            None => match models {
                 Err(Outcome::Idle(msg)) => {
                     last_idle = Some(Outcome::Idle(msg));
                     continue;
                 }
                 Err(other) => return Err(other),
-            };
-            parse_models(&v, now()).ok_or_else(|| Outcome::Failed("unexpected quota response from Antigravity".into()))?
+                Ok(_) => return Err(Outcome::Failed("unexpected quota response from Antigravity".into())),
+            },
         };
 
         if !profile.plan_checked
@@ -294,6 +302,27 @@ fn parse_models(v: &Value, now: i64) -> Option<Reading> {
     (!r.windows.is_empty()).then_some(r)
 }
 
+/// Combines the `fetchQuotaStatus` summary with the `fetchAvailableModels`
+/// pools. Weekly windows come only from the summary. For each 5-hour pool the
+/// reading with more usage wins, with its own reset, as long as that reset is
+/// still ahead; either reading alone is used when the other failed.
+fn merge_quota(quota: Option<Reading>, pools: Option<Reading>, now: i64) -> Option<Reading> {
+    let (mut r, pools) = match (quota, pools) {
+        (Some(q), Some(p)) => (q, p),
+        (q, p) => return q.or(p),
+    };
+    for key in [AG_GEMINI, AG_PARTNER] {
+        let Some(live) = pools.get(key).filter(|w| w.resets_at > now) else { continue };
+        match r.windows.iter_mut().find(|(k, _)| k == key) {
+            Some((_, w)) if live.used > w.effective(now) => *w = live,
+            Some(_) => {}
+            None => r.windows.push((key.to_owned(), live)),
+        }
+    }
+    r.sort_known();
+    Some(r)
+}
+
 /// `paidTier.name` ("Google AI Pro", "Google AI Ultra"), else `currentTier.name`.
 fn plan(v: &Value) -> Option<String> {
     ["paidTier", "currentTier"].into_iter().find_map(|k| v[k]["name"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
@@ -352,6 +381,50 @@ mod tests {
         .unwrap();
         let r_ex = parse_quota_status(&exhausted, 0).unwrap();
         assert_eq!(r_ex.get(AG_GEMINI), Some(Window::pct(100.0, 18_000)));
+    }
+
+    fn reading(windows: &[(&str, f64, i64)]) -> Reading {
+        let mut r = Reading::new(0);
+        for &(k, used, reset) in windows {
+            r.add(k, Window::pct(used, reset));
+        }
+        r.sort_known();
+        r
+    }
+
+    #[test]
+    fn merge_prefers_live_5h_usage() {
+        let now = 1_000;
+        // Summary says 0% with a sliding reset; the pools count 34% with the real reset.
+        let quota = reading(&[(WEEKLY, 0.0, 605_800), (AG_GEMINI, 0.0, 19_000), (AG_PARTNER, 0.0, 19_000), (AG_PARTNER_WEEKLY, 0.0, 0)]);
+        let pools = reading(&[(AG_GEMINI, 34.3, 4_300), (AG_PARTNER, 0.0, 19_000)]);
+        let r = merge_quota(Some(quota), Some(pools), now).unwrap();
+        assert_eq!(r.windows.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), [WEEKLY, AG_GEMINI, AG_PARTNER, AG_PARTNER_WEEKLY]);
+        assert_eq!(r.get(AG_GEMINI), Some(Window::pct(34.3, 4_300)));
+        assert_eq!(r.get(AG_PARTNER), Some(Window::pct(0.0, 19_000)));
+        assert_eq!(r.get(WEEKLY), Some(Window::pct(0.0, 605_800)));
+        assert_eq!(r.get(AG_PARTNER_WEEKLY), Some(Window::pct(0.0, 0)));
+
+        // The summary counts more: keep it and its reset.
+        let quota = reading(&[(WEEKLY, 12.0, 605_800), (AG_GEMINI, 40.0, 9_000)]);
+        let pools = reading(&[(AG_GEMINI, 10.0, 4_300), (AG_PARTNER, 5.0, 8_000)]);
+        let r = merge_quota(Some(quota), Some(pools), now).unwrap();
+        assert_eq!(r.get(AG_GEMINI), Some(Window::pct(40.0, 9_000)));
+        assert_eq!(r.get(WEEKLY), Some(Window::pct(12.0, 605_800)));
+        // A pool the summary lacks is added.
+        assert_eq!(r.get(AG_PARTNER), Some(Window::pct(5.0, 8_000)));
+
+        // A pool whose reset has passed is stale and ignored.
+        let quota = reading(&[(AG_GEMINI, 0.0, 19_000)]);
+        let pools = reading(&[(AG_GEMINI, 34.3, 900)]);
+        assert_eq!(merge_quota(Some(quota), Some(pools), now).unwrap().get(AG_GEMINI), Some(Window::pct(0.0, 19_000)));
+
+        // Either endpoint alone.
+        let quota = reading(&[(WEEKLY, 7.0, 605_800), (AG_GEMINI, 5.0, 19_000)]);
+        assert_eq!(merge_quota(Some(quota.clone()), None, now).unwrap().windows, quota.windows);
+        let pools = reading(&[(AG_GEMINI, 34.3, 4_300), (AG_PARTNER, 0.0, 19_000)]);
+        assert_eq!(merge_quota(None, Some(pools.clone()), now).unwrap().windows, pools.windows);
+        assert!(merge_quota(None, None, now).is_none());
     }
 
     #[test]
