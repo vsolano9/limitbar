@@ -11,15 +11,12 @@
 //! Each uses the same JSON (`token.access_token`, `token.expiry`, `id_token_email`).
 //! The project comes from `<profile>\cache\default_project_id.txt` or
 //! `<dir>\antigravity-cli\cache\default_project_id.txt` when present.
-//! Endpoints, both read on every check: `GET aicode.googleapis.com/v1alpha:fetchQuotaStatus`
-//! (group weekly + 5-hour summary buckets and per-model 5-hour reset times) and
-//! `POST daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
-//! (live 5-hour pools; the summary can report an untouched 0% 5-hour window
-//! while these count real usage). Weekly windows come from the summary, each
-//! 5-hour pool from whichever reports more usage, and either one alone when the
-//! other fails. A group's summary weekly is left out while its summary 5-hour
-//! window clearly under-counts the live pool (see `merge_quota`).
-//! Plan from `v1internal:loadCodeAssist` (`paidTier.name`).
+//! Endpoint: `POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
+//! (the same authoritative summary `agy /usage` reads: Gemini weekly + 5-hour
+//! and partner weekly + 5-hour). Falls back to (or fills an omitted 5-hour
+//! `resetTime` from) `POST daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
+//! when the summary fails, omits `gemini`, or leaves an untouched 5-hour reset
+//! blank. Plan from `v1internal:loadCodeAssist` (`paidTier.name`).
 //! Undocumented: every field is optional.
 
 use std::path::{Path, PathBuf};
@@ -34,13 +31,12 @@ use crate::usage::{AG_GEMINI, AG_PARTNER, AG_PARTNER_WEEKLY, Label, Reading, WEE
 
 pub const CREDENTIAL: &str = "gemini:antigravity";
 const TOKEN_FILE: &str = "antigravity-oauth-token";
-const AICODE_HOST: &str = "aicode.googleapis.com";
-const QUOTA_STATUS_PATH: &str = "/v1alpha:fetchQuotaStatus";
 const HOST: &str = "daily-cloudcode-pa.googleapis.com";
-/// The endpoints serve only clients that name Antigravity in the user agent
-/// (cloudcode-pa returns HTTP 403 otherwise), so Limitbar names itself and the
-/// client whose quota it reads.
-const USER_AGENT: &str = concat!("Limitbar/", env!("CARGO_PKG_VERSION"), " antigravity");
+/// The endpoints require `antigravity` in the user agent (HTTP 403 otherwise),
+/// and `v1internal:retrieveUserQuotaSummary` omits the `Gemini Models` group
+/// (weekly + 5-hour) unless the `antigravity/<version>` token is at least
+/// `2.6.0`. Limitbar names itself and the client version whose quota it reads.
+const USER_AGENT: &str = concat!("Limitbar/", env!("CARGO_PKG_VERSION"), " antigravity/3.0.0");
 const IDLE: &str = "Sign-in token expired or revoked. Showing the last values; run agy to refresh it.";
 
 fn t3_token_paths() -> Vec<PathBuf> {
@@ -138,48 +134,55 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
     let mut last_idle: Option<Outcome> = None;
     for cand in candidates {
         let bearer = format!("Bearer {}", cand.token);
-        let get_headers = [("Authorization", bearer.as_str()), ("Accept", "application/json"), ("User-Agent", USER_AGENT)];
-        let post_headers = [
+        let headers = [
             ("Authorization", bearer.as_str()),
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
             ("User-Agent", USER_AGENT),
         ];
-        let call =
-            |method: &str, body: &Value| http.post(HOST, &format!("/v1internal:{method}"), &post_headers, body.to_string().as_bytes());
+        let call = |method: &str, body: &Value| http.post(HOST, &format!("/v1internal:{method}"), &headers, body.to_string().as_bytes());
 
         let at = now();
-        // A transport error or unexpected status leaves only the per-model pools below.
-        let quota = match http.get(AICODE_HOST, QUOTA_STATUS_PATH, &get_headers) {
-            Ok(resp) if resp.status == 401 => {
-                last_idle = Some(Outcome::Idle(IDLE.into()));
-                continue;
-            }
-            Ok(resp) if resp.status == 429 => return Err(super::limited(resp.retry_after)),
-            Ok(resp) if resp.status == 200 => serde_json::from_slice::<Value>(&resp.body).ok().and_then(|v| parse_quota_status(&v, at)),
-            _ => None,
-        };
-
-        // Always read the per-model pools too: the summary can report an
-        // untouched 5-hour window (0% with a sliding reset) while these count
-        // the live usage with its real reset.
         let project = read_project_id(&cand.project_dir, &fallback_dir);
         let body = project.map_or_else(|| serde_json::json!({}), |p| serde_json::json!({ "project": p }));
-        let models = json_body(call("fetchAvailableModels", &body), IDLE);
-        // A 429 here backs off the whole source, as on the summary GET: the
-        // summary alone may be the suspect untouched 0% this read exists to correct.
-        if let Err(Outcome::Limited(until)) = models {
-            return Err(Outcome::Limited(until));
-        }
-        let pools = models.as_ref().ok().and_then(|v| parse_models(v, at));
 
-        let mut r = match merge_quota(quota, pools, at) {
-            Some(r) => r,
-            None => match models {
-                Err(Outcome::Idle(msg)) => {
+        let summary_resp = json_body(call("retrieveUserQuotaSummary", &body), IDLE);
+        let summary = match &summary_resp {
+            Err(Outcome::Idle(msg)) => {
+                last_idle = Some(Outcome::Idle(msg.clone()));
+                continue;
+            }
+            Err(Outcome::Limited(until)) => return Err(Outcome::Limited(*until)),
+            Ok(v) => parse_quota_summary(v, at),
+            Err(Outcome::Failed(_) | Outcome::Fresh(_)) => None,
+        };
+
+        // Call `fetchAvailableModels` only when the summary failed, omitted the
+        // Gemini 5-hour pool (e.g. if a future server gate drops `Gemini Models`),
+        // or omitted its 5-hour `resetTime` because the window is untouched
+        // (downstream consumers expect a future reset timestamp on `gemini`).
+        let need_pools = summary.as_ref().and_then(|r| r.get(AG_GEMINI)).is_none_or(|w| w.resets_at <= at);
+        let pools = if need_pools {
+            let models = json_body(call("fetchAvailableModels", &body), IDLE);
+            if let Err(Outcome::Limited(until)) = models {
+                return Err(Outcome::Limited(until));
+            }
+            match models {
+                Ok(ref v) => parse_models(v, at),
+                Err(Outcome::Idle(msg)) if summary.is_none() => {
                     last_idle = Some(Outcome::Idle(msg));
                     continue;
                 }
+                Err(other) if summary.is_none() => return Err(other),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let mut r = match merge_quota(summary, pools, at) {
+            Some(r) => r,
+            None => match summary_resp {
                 Err(other) => return Err(other),
                 Ok(_) => return Err(Outcome::Failed("unexpected quota response from Antigravity".into())),
             },
@@ -198,86 +201,75 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
     Err(last_idle.unwrap_or_else(|| Outcome::Idle(IDLE.into())))
 }
 
-/// Maps a `quotaSummary` bucket to `(window_key, optional 5-hour pool index for fallback resetTime)`.
-fn quota_bucket_key(bucket_id: &str, group_name: &str, window_label: &str) -> Option<(&'static str, Option<usize>)> {
+/// Maps a quota summary bucket to a Limitbar window key.
+fn quota_bucket_key(bucket_id: &str, group_name: &str, window_label: &str) -> Option<&'static str> {
     match bucket_id {
-        "gemini-weekly" => Some((WEEKLY, None)),
-        "gemini-5h" => Some((AG_GEMINI, Some(0))),
-        "3p-weekly" => Some((AG_PARTNER_WEEKLY, None)),
-        "3p-5h" => Some((AG_PARTNER, Some(1))),
+        "gemini-weekly" => Some(WEEKLY),
+        "gemini-5h" => Some(AG_GEMINI),
+        "3p-weekly" => Some(AG_PARTNER_WEEKLY),
+        "3p-5h" => Some(AG_PARTNER),
         _ => {
             let is_gemini = bucket_id.starts_with("gemini") || group_name.starts_with("gemini");
             let is_partner = bucket_id.starts_with("3p") || group_name.contains("claude") || group_name.contains("gpt");
             match (is_gemini, is_partner, window_label) {
-                (true, _, "weekly") => Some((WEEKLY, None)),
-                (true, _, "5h") => Some((AG_GEMINI, Some(0))),
-                (_, true, "weekly") => Some((AG_PARTNER_WEEKLY, None)),
-                (_, true, "5h") => Some((AG_PARTNER, Some(1))),
+                (true, _, "weekly") => Some(WEEKLY),
+                (true, _, "5h") => Some(AG_GEMINI),
+                (_, true, "weekly") => Some(AG_PARTNER_WEEKLY),
+                (_, true, "5h") => Some(AG_PARTNER),
                 _ => None,
             }
         }
     }
 }
 
-/// Parses `v1alpha:fetchQuotaStatus`: reads `quotaSummary.groups` for weekly
-/// and 5-hour Gemini and partner pools, using top-level 5-hour `buckets` when
-/// an untouched summary bucket omits `resetTime` (or when `quotaSummary` is absent).
-fn parse_quota_status(v: &Value, now: i64) -> Option<Reading> {
-    let mut fallback_5h_reset: [Option<i64>; 2] = [None, None];
-    let mut fallback_5h_pool: [Option<(f64, i64)>; 2] = [None, None];
-    if let Some(buckets) = v.get("buckets").and_then(Value::as_array) {
-        for b in buckets {
-            let Some(id) = b["model"]["modelId"].as_str() else { continue };
-            let Some(reset) = b["resetTime"].as_str().and_then(parse_iso8601) else { continue };
-            let idx = usize::from(!id.starts_with("gemini"));
-            fallback_5h_reset[idx] = Some(fallback_5h_reset[idx].map_or(reset, |r| r.min(reset)));
-            // `remainingFraction` is a non-optional proto3 float, so 0.0 is omitted in JSON.
-            let left = b["remainingFraction"].as_f64().unwrap_or(0.0);
-            fallback_5h_pool[idx] = Some(match fallback_5h_pool[idx] {
-                Some((l, r)) => (l.min(left), r.min(reset)),
-                None => (left, reset),
-            });
-        }
+fn add_summary_bucket(r: &mut Reading, b: &Value, group_name: &str) {
+    if b["disabled"].as_bool() == Some(true) {
+        return;
     }
+    let bid = b["bucketId"].as_str().unwrap_or("");
+    let win_label = b["window"].as_str().or_else(|| b["refreshWindowLabel"].as_str()).unwrap_or("");
+    let Some(key) = quota_bucket_key(bid, group_name, win_label) else { return };
+    // `remaining` is a proto3 `oneof { remainingFraction, remainingAmount }`;
+    // skip amount-only buckets, and treat an omitted fraction on a populated
+    // bucket as 0.0 (100% exhausted).
+    let left = if let Some(f) = b["remainingFraction"].as_f64() {
+        f
+    } else if b["remainingAmount"].is_number() || b["remainingAmount"].is_string() {
+        return;
+    } else if b["resetTime"].is_string() || !win_label.is_empty() || b["displayName"].is_string() {
+        0.0
+    } else {
+        return;
+    };
+    let used = ((1.0 - left) * 100.0).clamp(0.0, 100.0);
+    let resets_at = b["resetTime"].as_str().and_then(parse_iso8601).filter(|&t| t > 0).unwrap_or(0);
+    r.add(key, Window::pct(used, resets_at));
+    if key == WEEKLY && r.label(WEEKLY).is_none() {
+        r.labels.push(Label { key: WEEKLY.to_owned(), name: Some("Gemini models (weekly)".into()), ..Default::default() });
+    }
+}
 
+/// Parses `v1internal:retrieveUserQuotaSummary`: reads `groups[].buckets[]`
+/// (or deprecated top-level `buckets[]` when `groups` is absent) for Gemini
+/// and partner weekly + 5-hour pools.
+fn parse_quota_summary(v: &Value, now: i64) -> Option<Reading> {
     let mut r = Reading::new(now);
-    if let Some(groups) = v.pointer("/quotaSummary/groups").and_then(Value::as_array) {
+    let groups = v.get("groups").or_else(|| v.pointer("/quotaSummary/groups")).and_then(Value::as_array);
+    if let Some(groups) = groups {
         for group in groups {
             let gname = group["displayName"].as_str().unwrap_or("").to_ascii_lowercase();
             for b in group.get("buckets").and_then(Value::as_array).into_iter().flatten() {
-                if b["disabled"].as_bool() == Some(true) {
-                    continue;
-                }
-                let bid = b["bucketId"].as_str().unwrap_or("");
-                let win_label = b["refreshWindowLabel"].as_str().or_else(|| b["window"].as_str()).unwrap_or("");
-                let Some((key, is_5h_idx)) = quota_bucket_key(bid, &gname, win_label) else { continue };
-                // Proto3 omits `remainingFraction` when 0.0 (100% exhausted).
-                let left = if let Some(f) = b["remainingFraction"].as_f64() {
-                    f
-                } else if b["resetTime"].is_string() || !win_label.is_empty() || b["displayName"].is_string() {
-                    0.0
-                } else {
-                    continue;
-                };
-                let used = ((1.0 - left) * 100.0).clamp(0.0, 100.0);
-                let resets_at =
-                    b["resetTime"].as_str().and_then(parse_iso8601).or_else(|| is_5h_idx.and_then(|i| fallback_5h_reset[i])).unwrap_or(0);
-                r.add(key, Window::pct(used, resets_at));
-                if key == WEEKLY && r.label(WEEKLY).is_none() {
-                    r.labels.push(Label { key: WEEKLY.to_owned(), name: Some("Gemini models (weekly)".into()), ..Default::default() });
-                }
+                add_summary_bucket(&mut r, b, &gname);
             }
         }
     }
-
-    if r.windows.is_empty() {
-        for (key, pool) in [AG_GEMINI, AG_PARTNER].into_iter().zip(fallback_5h_pool) {
-            if let Some((left, reset)) = pool {
-                r.add(key, Window::pct(((1.0 - left) * 100.0).clamp(0.0, 100.0), reset));
-            }
+    if r.windows.is_empty()
+        && let Some(buckets) = v.get("buckets").and_then(Value::as_array)
+    {
+        for b in buckets {
+            add_summary_bucket(&mut r, b, "");
         }
     }
-
     r.sort_known();
     (!r.windows.is_empty()).then_some(r)
 }
@@ -309,43 +301,29 @@ fn parse_models(v: &Value, now: i64) -> Option<Reading> {
     (!r.windows.is_empty()).then_some(r)
 }
 
-/// Percentage points a live pool may lead the summary's own 5-hour window
-/// (usage landing between the two reads) before the summary counts as stale.
-const STALE_SUMMARY_MARGIN: f64 = 1.0;
-
-/// Combines the `fetchQuotaStatus` summary with the `fetchAvailableModels`
-/// pools. Weekly windows come only from the summary. For each 5-hour pool the
-/// reading with more usage wins, with its own reset, as long as that reset is
-/// still ahead; either reading alone is used when the other failed.
-///
-/// When a live pool counts clearly more than the summary's 5-hour window for
-/// the same models, the summary is not counting this account's usage (agy reads
-/// it in shadow mode), so that group's weekly window is only a placeholder
-/// (0% with a reset sliding to now + 7 days) and is left out rather than shown
-/// as a reading.
-fn merge_quota(quota: Option<Reading>, pools: Option<Reading>, now: i64) -> Option<Reading> {
-    let (mut r, pools) = match (quota, pools) {
-        (Some(q), Some(p)) => (q, p),
-        (q, p) => return q.or(p),
+/// Combines `retrieveUserQuotaSummary` with `fetchAvailableModels` when the
+/// fallback ran (missing `gemini`, untouched 5-hour bucket without `resetTime`,
+/// or summary failure). Weekly windows come only from the summary; 5-hour pools
+/// take any missing pool or missing future reset timestamp from `pools` (and
+/// adopt higher live usage when `pools` has a future reset).
+fn merge_quota(summary: Option<Reading>, pools: Option<Reading>, now: i64) -> Option<Reading> {
+    let (mut r, pools) = match (summary, pools) {
+        (Some(s), Some(p)) => (s, p),
+        (s, p) => return s.or(p),
     };
-    let mut stale: Vec<&str> = Vec::new();
-    for (key, weekly) in [(AG_GEMINI, WEEKLY), (AG_PARTNER, AG_PARTNER_WEEKLY)] {
+    for key in [AG_GEMINI, AG_PARTNER] {
         let Some(live) = pools.get(key).filter(|w| w.resets_at > now) else { continue };
         match r.windows.iter_mut().find(|(k, _)| k == key) {
             Some((_, w)) => {
-                let summary = w.effective(now);
-                if live.used > summary + STALE_SUMMARY_MARGIN {
-                    stale.push(weekly);
-                }
-                if live.used > summary {
+                if live.used > w.effective(now) {
                     *w = live;
+                } else if w.resets_at <= now {
+                    w.resets_at = live.resets_at;
                 }
             }
             None => r.windows.push((key.to_owned(), live)),
         }
     }
-    r.windows.retain(|(k, _)| !stale.contains(&k.as_str()));
-    r.labels.retain(|l| !stale.contains(&l.key.as_str()));
     r.sort_known();
     Some(r)
 }
@@ -360,53 +338,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quota_status_weekly_and_5h() {
+    fn quota_summary_weekly_and_5h() {
         let v: Value = serde_json::from_str(
             r#"{
-                "buckets": [
-                    {"remainingFraction": 1, "resetTime": "1970-01-01T05:00:00Z", "model": {"modelId": "claude-opus-5-5"}},
-                    {"remainingFraction": 0.77, "resetTime": "1970-01-01T04:00:00Z", "model": {"modelId": "gemini-3.8-flash"}}
-                ],
-                "quotaSummary": {
-                    "groups": [
-                        {
-                            "displayName": "Gemini Models",
-                            "buckets": [
-                                {"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "refreshWindowLabel": "weekly", "remainingFraction": 0.94, "resetTime": "1970-01-08T00:00:00Z"},
-                                {"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "refreshWindowLabel": "5h", "remainingFraction": 0.75}
-                            ]
-                        },
-                        {
-                            "displayName": "Claude and GPT models",
-                            "buckets": [
-                                {"bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "refreshWindowLabel": "weekly", "remainingFraction": 1},
-                                {"bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining", "refreshWindowLabel": "5h", "remainingFraction": 1},
-                                {"bucketId": "3p-extra", "displayName": "Disabled", "disabled": true, "refreshWindowLabel": "weekly", "remainingFraction": 0.5}
-                            ]
-                        }
-                    ]
-                }
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0.49, "resetTime": "1970-01-08T00:00:00Z"},
+                            {"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "remainingFraction": 0.82, "resetTime": "1970-01-01T04:00:00Z"}
+                        ]
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 1},
+                            {"bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "remainingFraction": 1},
+                            {"bucketId": "3p-extra", "displayName": "Disabled", "disabled": true, "window": "weekly", "remainingFraction": 0.5},
+                            {"bucketId": "gemini-credits", "displayName": "Credits", "window": "weekly", "remainingAmount": "100"}
+                        ]
+                    }
+                ]
             }"#,
         )
         .unwrap();
-        let r = parse_quota_status(&v, 0).unwrap();
+        let r = parse_quota_summary(&v, 0).unwrap();
         assert_eq!(r.windows.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), [WEEKLY, AG_GEMINI, AG_PARTNER, AG_PARTNER_WEEKLY]);
         let wk = r.get(WEEKLY).unwrap();
-        assert!((wk.used - 6.0).abs() < 1e-6);
+        assert!((wk.used - 51.0).abs() < 1e-6);
         assert_eq!(wk.resets_at, 604_800);
         assert_eq!(r.label(WEEKLY).and_then(|l| l.name.as_deref()), Some("Gemini models (weekly)"));
-        assert_eq!(r.get(AG_GEMINI), Some(Window::pct(25.0, 14_400)));
-        assert_eq!(r.get(AG_PARTNER), Some(Window::pct(0.0, 18_000)));
+        let g5 = r.get(AG_GEMINI).unwrap();
+        assert!((g5.used - 18.0).abs() < 1e-6);
+        assert_eq!(g5.resets_at, 14_400);
+        assert_eq!(r.get(AG_PARTNER), Some(Window::pct(0.0, 0)));
         assert_eq!(r.get(AG_PARTNER_WEEKLY), Some(Window::pct(0.0, 0)));
 
-        // Proto3 omits remainingFraction when 0.0 (100% exhausted).
+        // Exhausted bucket with omitted remainingFraction -> 100% used.
         let exhausted: Value = serde_json::from_str(
-            r#"{"quotaSummary":{"groups":[{"displayName":"Gemini Models","buckets":[
-                {"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","refreshWindowLabel":"5h","resetTime":"1970-01-01T05:00:00Z"}
-            ]}]}}"#,
+            r#"{"groups":[{"displayName":"Gemini Models","buckets":[
+                {"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","window":"5h","resetTime":"1970-01-01T05:00:00Z"}
+            ]}]}"#,
         )
         .unwrap();
-        let r_ex = parse_quota_status(&exhausted, 0).unwrap();
+        let r_ex = parse_quota_summary(&exhausted, 0).unwrap();
         assert_eq!(r_ex.get(AG_GEMINI), Some(Window::pct(100.0, 18_000)));
     }
 
@@ -420,61 +395,31 @@ mod tests {
     }
 
     #[test]
-    fn merge_prefers_live_5h_usage() {
+    fn merge_fills_missing_5h_and_resets() {
         let now = 1_000;
-        // Summary says 0% with a sliding reset; the pools count 34% with the real reset.
-        // The summary is not counting Gemini usage, so its Gemini weekly placeholder goes;
-        // the partner group agrees (0% both), so its weekly stays.
-        let mut quota =
-            reading(&[(WEEKLY, 0.0, 605_800), (AG_GEMINI, 0.0, 19_000), (AG_PARTNER, 0.0, 19_000), (AG_PARTNER_WEEKLY, 0.0, 0)]);
-        quota.labels.push(Label { key: WEEKLY.to_owned(), name: Some("Gemini models (weekly)".into()), ..Default::default() });
-        let pools = reading(&[(AG_GEMINI, 34.3, 4_300), (AG_PARTNER, 0.0, 19_000)]);
-        let r = merge_quota(Some(quota), Some(pools), now).unwrap();
-        assert_eq!(r.windows.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), [AG_GEMINI, AG_PARTNER, AG_PARTNER_WEEKLY]);
-        assert_eq!(r.get(AG_GEMINI), Some(Window::pct(34.3, 4_300)));
+        // Untouched gemini-5h omits resetTime: pools fills the future reset while keeping weekly.
+        let summary = reading(&[(WEEKLY, 51.0, 605_800), (AG_GEMINI, 0.0, 0), (AG_PARTNER, 0.0, 0)]);
+        let pools = reading(&[(AG_GEMINI, 0.0, 19_000), (AG_PARTNER, 0.0, 19_000)]);
+        let r = merge_quota(Some(summary), Some(pools), now).unwrap();
+        assert_eq!(r.get(WEEKLY), Some(Window::pct(51.0, 605_800)));
+        assert_eq!(r.get(AG_GEMINI), Some(Window::pct(0.0, 19_000)));
         assert_eq!(r.get(AG_PARTNER), Some(Window::pct(0.0, 19_000)));
+
+        // Summary missing Gemini Models (e.g. future server version gate): pools adds gemini 5h, weekly stays absent.
+        let summary = reading(&[(AG_PARTNER, 0.0, 0), (AG_PARTNER_WEEKLY, 0.0, 0)]);
+        let pools = reading(&[(AG_GEMINI, 17.5, 4_300), (AG_PARTNER, 0.0, 19_000)]);
+        let r = merge_quota(Some(summary), Some(pools), now).unwrap();
         assert_eq!(r.get(WEEKLY), None);
-        assert!(r.label(WEEKLY).is_none());
-        assert_eq!(r.get(AG_PARTNER_WEEKLY), Some(Window::pct(0.0, 0)));
-
-        // A stale partner summary drops only the partner weekly.
-        let quota =
-            reading(&[(WEEKLY, 6.0, 605_800), (AG_GEMINI, 23.0, 9_000), (AG_PARTNER, 0.0, 19_000), (AG_PARTNER_WEEKLY, 0.0, 605_800)]);
-        let pools = reading(&[(AG_GEMINI, 23.0, 9_000), (AG_PARTNER, 12.0, 8_000)]);
-        let r = merge_quota(Some(quota), Some(pools), now).unwrap();
-        assert_eq!(r.get(WEEKLY), Some(Window::pct(6.0, 605_800)));
-        assert_eq!(r.get(AG_PARTNER), Some(Window::pct(12.0, 8_000)));
-        assert_eq!(r.get(AG_PARTNER_WEEKLY), None);
-
-        // Within the margin (usage landing between the two reads): the summary is live.
-        let quota = reading(&[(WEEKLY, 6.0, 605_800), (AG_GEMINI, 23.0, 9_000)]);
-        let pools = reading(&[(AG_GEMINI, 23.4, 9_000)]);
-        let r = merge_quota(Some(quota), Some(pools), now).unwrap();
-        assert_eq!(r.get(WEEKLY), Some(Window::pct(6.0, 605_800)));
-        assert_eq!(r.get(AG_GEMINI), Some(Window::pct(23.4, 9_000)));
-
-        // No usage anywhere: the untouched weekly is a true 0%.
-        let quota = reading(&[(WEEKLY, 0.0, 605_800), (AG_GEMINI, 0.0, 19_000)]);
-        let pools = reading(&[(AG_GEMINI, 0.0, 19_000)]);
-        assert_eq!(merge_quota(Some(quota), Some(pools), now).unwrap().get(WEEKLY), Some(Window::pct(0.0, 605_800)));
-
-        // The summary counts more: keep it and its reset.
-        let quota = reading(&[(WEEKLY, 12.0, 605_800), (AG_GEMINI, 40.0, 9_000)]);
-        let pools = reading(&[(AG_GEMINI, 10.0, 4_300), (AG_PARTNER, 5.0, 8_000)]);
-        let r = merge_quota(Some(quota), Some(pools), now).unwrap();
-        assert_eq!(r.get(AG_GEMINI), Some(Window::pct(40.0, 9_000)));
-        assert_eq!(r.get(WEEKLY), Some(Window::pct(12.0, 605_800)));
-        // A pool the summary lacks is added.
-        assert_eq!(r.get(AG_PARTNER), Some(Window::pct(5.0, 8_000)));
+        assert_eq!(r.get(AG_GEMINI), Some(Window::pct(17.5, 4_300)));
 
         // A pool whose reset has passed is stale and ignored.
-        let quota = reading(&[(AG_GEMINI, 0.0, 19_000)]);
+        let summary = reading(&[(AG_GEMINI, 0.0, 19_000)]);
         let pools = reading(&[(AG_GEMINI, 34.3, 900)]);
-        assert_eq!(merge_quota(Some(quota), Some(pools), now).unwrap().get(AG_GEMINI), Some(Window::pct(0.0, 19_000)));
+        assert_eq!(merge_quota(Some(summary), Some(pools), now).unwrap().get(AG_GEMINI), Some(Window::pct(0.0, 19_000)));
 
         // Either endpoint alone.
-        let quota = reading(&[(WEEKLY, 7.0, 605_800), (AG_GEMINI, 5.0, 19_000)]);
-        assert_eq!(merge_quota(Some(quota.clone()), None, now).unwrap().windows, quota.windows);
+        let summary = reading(&[(WEEKLY, 51.0, 605_800), (AG_GEMINI, 18.0, 19_000)]);
+        assert_eq!(merge_quota(Some(summary.clone()), None, now).unwrap().windows, summary.windows);
         let pools = reading(&[(AG_GEMINI, 34.3, 4_300), (AG_PARTNER, 0.0, 19_000)]);
         assert_eq!(merge_quota(None, Some(pools.clone()), now).unwrap().windows, pools.windows);
         assert!(merge_quota(None, None, now).is_none());
