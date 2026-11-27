@@ -17,7 +17,9 @@
 //! (live 5-hour pools; the summary can report an untouched 0% 5-hour window
 //! while these count real usage). Weekly windows come from the summary, each
 //! 5-hour pool from whichever reports more usage, and either one alone when the
-//! other fails. Plan from `v1internal:loadCodeAssist` (`paidTier.name`).
+//! other fails. A group's summary weekly is left out while its summary 5-hour
+//! window clearly under-counts the live pool (see `merge_quota`).
+//! Plan from `v1internal:loadCodeAssist` (`paidTier.name`).
 //! Undocumented: every field is optional.
 
 use std::path::{Path, PathBuf};
@@ -307,23 +309,43 @@ fn parse_models(v: &Value, now: i64) -> Option<Reading> {
     (!r.windows.is_empty()).then_some(r)
 }
 
+/// Percentage points a live pool may lead the summary's own 5-hour window
+/// (usage landing between the two reads) before the summary counts as stale.
+const STALE_SUMMARY_MARGIN: f64 = 1.0;
+
 /// Combines the `fetchQuotaStatus` summary with the `fetchAvailableModels`
 /// pools. Weekly windows come only from the summary. For each 5-hour pool the
 /// reading with more usage wins, with its own reset, as long as that reset is
 /// still ahead; either reading alone is used when the other failed.
+///
+/// When a live pool counts clearly more than the summary's 5-hour window for
+/// the same models, the summary is not counting this account's usage (agy reads
+/// it in shadow mode), so that group's weekly window is only a placeholder
+/// (0% with a reset sliding to now + 7 days) and is left out rather than shown
+/// as a reading.
 fn merge_quota(quota: Option<Reading>, pools: Option<Reading>, now: i64) -> Option<Reading> {
     let (mut r, pools) = match (quota, pools) {
         (Some(q), Some(p)) => (q, p),
         (q, p) => return q.or(p),
     };
-    for key in [AG_GEMINI, AG_PARTNER] {
+    let mut stale: Vec<&str> = Vec::new();
+    for (key, weekly) in [(AG_GEMINI, WEEKLY), (AG_PARTNER, AG_PARTNER_WEEKLY)] {
         let Some(live) = pools.get(key).filter(|w| w.resets_at > now) else { continue };
         match r.windows.iter_mut().find(|(k, _)| k == key) {
-            Some((_, w)) if live.used > w.effective(now) => *w = live,
-            Some(_) => {}
+            Some((_, w)) => {
+                let summary = w.effective(now);
+                if live.used > summary + STALE_SUMMARY_MARGIN {
+                    stale.push(weekly);
+                }
+                if live.used > summary {
+                    *w = live;
+                }
+            }
             None => r.windows.push((key.to_owned(), live)),
         }
     }
+    r.windows.retain(|(k, _)| !stale.contains(&k.as_str()));
+    r.labels.retain(|l| !stale.contains(&l.key.as_str()));
     r.sort_known();
     Some(r)
 }
@@ -401,14 +423,40 @@ mod tests {
     fn merge_prefers_live_5h_usage() {
         let now = 1_000;
         // Summary says 0% with a sliding reset; the pools count 34% with the real reset.
-        let quota = reading(&[(WEEKLY, 0.0, 605_800), (AG_GEMINI, 0.0, 19_000), (AG_PARTNER, 0.0, 19_000), (AG_PARTNER_WEEKLY, 0.0, 0)]);
+        // The summary is not counting Gemini usage, so its Gemini weekly placeholder goes;
+        // the partner group agrees (0% both), so its weekly stays.
+        let mut quota =
+            reading(&[(WEEKLY, 0.0, 605_800), (AG_GEMINI, 0.0, 19_000), (AG_PARTNER, 0.0, 19_000), (AG_PARTNER_WEEKLY, 0.0, 0)]);
+        quota.labels.push(Label { key: WEEKLY.to_owned(), name: Some("Gemini models (weekly)".into()), ..Default::default() });
         let pools = reading(&[(AG_GEMINI, 34.3, 4_300), (AG_PARTNER, 0.0, 19_000)]);
         let r = merge_quota(Some(quota), Some(pools), now).unwrap();
-        assert_eq!(r.windows.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), [WEEKLY, AG_GEMINI, AG_PARTNER, AG_PARTNER_WEEKLY]);
+        assert_eq!(r.windows.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), [AG_GEMINI, AG_PARTNER, AG_PARTNER_WEEKLY]);
         assert_eq!(r.get(AG_GEMINI), Some(Window::pct(34.3, 4_300)));
         assert_eq!(r.get(AG_PARTNER), Some(Window::pct(0.0, 19_000)));
-        assert_eq!(r.get(WEEKLY), Some(Window::pct(0.0, 605_800)));
+        assert_eq!(r.get(WEEKLY), None);
+        assert!(r.label(WEEKLY).is_none());
         assert_eq!(r.get(AG_PARTNER_WEEKLY), Some(Window::pct(0.0, 0)));
+
+        // A stale partner summary drops only the partner weekly.
+        let quota =
+            reading(&[(WEEKLY, 6.0, 605_800), (AG_GEMINI, 23.0, 9_000), (AG_PARTNER, 0.0, 19_000), (AG_PARTNER_WEEKLY, 0.0, 605_800)]);
+        let pools = reading(&[(AG_GEMINI, 23.0, 9_000), (AG_PARTNER, 12.0, 8_000)]);
+        let r = merge_quota(Some(quota), Some(pools), now).unwrap();
+        assert_eq!(r.get(WEEKLY), Some(Window::pct(6.0, 605_800)));
+        assert_eq!(r.get(AG_PARTNER), Some(Window::pct(12.0, 8_000)));
+        assert_eq!(r.get(AG_PARTNER_WEEKLY), None);
+
+        // Within the margin (usage landing between the two reads): the summary is live.
+        let quota = reading(&[(WEEKLY, 6.0, 605_800), (AG_GEMINI, 23.0, 9_000)]);
+        let pools = reading(&[(AG_GEMINI, 23.4, 9_000)]);
+        let r = merge_quota(Some(quota), Some(pools), now).unwrap();
+        assert_eq!(r.get(WEEKLY), Some(Window::pct(6.0, 605_800)));
+        assert_eq!(r.get(AG_GEMINI), Some(Window::pct(23.4, 9_000)));
+
+        // No usage anywhere: the untouched weekly is a true 0%.
+        let quota = reading(&[(WEEKLY, 0.0, 605_800), (AG_GEMINI, 0.0, 19_000)]);
+        let pools = reading(&[(AG_GEMINI, 0.0, 19_000)]);
+        assert_eq!(merge_quota(Some(quota), Some(pools), now).unwrap().get(WEEKLY), Some(Window::pct(0.0, 605_800)));
 
         // The summary counts more: keep it and its reset.
         let quota = reading(&[(WEEKLY, 12.0, 605_800), (AG_GEMINI, 40.0, 9_000)]);
