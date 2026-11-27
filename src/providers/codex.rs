@@ -63,11 +63,8 @@ fn parse(v: &Value, now: i64) -> Option<Reading> {
 /// time: readings are cached and shown later, where a countdown would be stale.
 fn unavailable_models(v: &Value) -> Option<String> {
     let models = v.get("model_usage")?.as_object()?;
-    let blocked: Vec<&str> = models
-        .iter()
-        .filter(|(_, m)| m.get("available").and_then(Value::as_bool) == Some(false))
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let blocked: Vec<&str> =
+        models.iter().filter(|(_, m)| m.get("available").and_then(Value::as_bool) == Some(false)).map(|(name, _)| name.as_str()).collect();
     (!blocked.is_empty()).then(|| format!("Model limit reached: {}", blocked.join(", ")))
 }
 

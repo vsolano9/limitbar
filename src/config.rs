@@ -775,13 +775,7 @@ impl Parser<'_> {
                 .windows
                 .iter()
                 .take(MAX_BARS)
-                .map(|w| Bar {
-                    keys: vec![w.key.clone()],
-                    tag: w.tag.clone(),
-                    name: w.name.clone(),
-                    unit: w.unit.clone(),
-                    optional: false,
-                })
+                .map(|w| Bar { keys: vec![w.key.clone()], tag: w.tag.clone(), name: w.name.clone(), unit: w.unit.clone(), optional: false })
                 .collect(),
             (Provider::System { .. }, _) => [system::CPU, system::MEMORY, system::GPU].into_iter().map(Bar::key).collect(),
             _ => Vec::new(),
