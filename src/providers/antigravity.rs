@@ -19,6 +19,7 @@
 //! blank. Plan from `v1internal:loadCodeAssist` (`paidTier.name`).
 //! Undocumented: every field is optional.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -37,6 +38,8 @@ const HOST: &str = "daily-cloudcode-pa.googleapis.com";
 /// (weekly + 5-hour) unless the `antigravity/<version>` token is at least
 /// `2.6.0`. Limitbar names itself and the client version whose quota it reads.
 const USER_AGENT: &str = concat!("Limitbar/", env!("CARGO_PKG_VERSION"), " antigravity/3.0.0");
+/// Requests one check may send, across every sign-in it tries.
+const REQUESTS_PER_CHECK: u8 = 2;
 const IDLE: &str = "Sign-in token expired or revoked. Showing the last values; run agy to refresh it.";
 
 fn t3_token_paths() -> Vec<PathBuf> {
@@ -132,7 +135,12 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
     }
     let fallback_dir = dir.join("antigravity-cli");
     let mut last_idle: Option<Outcome> = None;
+    // At most two requests per check, across every sign-in tried.
+    let budget = Cell::new(REQUESTS_PER_CHECK);
     for cand in candidates {
+        if budget.get() == 0 {
+            break;
+        }
         let bearer = format!("Bearer {}", cand.token);
         let headers = [
             ("Authorization", bearer.as_str()),
@@ -140,7 +148,10 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
             ("Accept", "application/json"),
             ("User-Agent", USER_AGENT),
         ];
-        let call = |method: &str, body: &Value| http.post(HOST, &format!("/v1internal:{method}"), &headers, body.to_string().as_bytes());
+        let call = |method: &str, body: &Value| {
+            budget.set(budget.get() - 1);
+            http.post(HOST, &format!("/v1internal:{method}"), &headers, body.to_string().as_bytes())
+        };
 
         let at = now();
         let project = read_project_id(&cand.project_dir, &fallback_dir);
@@ -167,7 +178,7 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         // or omitted its 5-hour `resetTime` because the window is untouched
         // (downstream consumers expect a future reset timestamp on `gemini`).
         let need_pools = summary.as_ref().and_then(|r| r.get(AG_GEMINI)).is_none_or(|w| w.resets_at <= at);
-        let pools = if need_pools {
+        let pools = if need_pools && budget.get() > 0 {
             let models = json_body(call("fetchAvailableModels", &body), IDLE);
             if let Err(Outcome::Limited(until)) = models {
                 return Err(Outcome::Limited(until));
@@ -197,9 +208,9 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
             },
         };
 
-        // At most two requests per check: the plan waits for a check that did
-        // not need the fallback. Its 429 backs off the source like the others.
-        if !profile.plan_checked && !need_pools {
+        // The plan waits for a check with a request to spare (one that did not
+        // need the fallback). Its 429 backs off the source like the others.
+        if !profile.plan_checked && budget.get() > 0 {
             match json_body(call("loadCodeAssist", &serde_json::json!({ "metadata": { "ideType": "ANTIGRAVITY" } })), IDLE) {
                 Ok(v) => {
                     profile.plan = plan(&v).or(profile.plan.take());
@@ -320,8 +331,9 @@ fn parse_models(v: &Value, now: i64) -> Option<Reading> {
 /// fallback ran (missing `gemini`, untouched 5-hour bucket without `resetTime`,
 /// or summary failure). Weekly windows come only from the summary. A 5-hour pool
 /// with a future reset in `pools` fills a missing pool, replaces a summary window
-/// whose reset has passed (usage and reset stay one pair), wins when it reports
-/// more usage, and otherwise only lends its reset to an untouched window.
+/// without a future reset (missing or passed), and wins when it reports more
+/// usage. It is always taken whole: usage and reset stay one pair, so an
+/// exhausted summary window with no reset never borrows the pool's reset.
 fn merge_quota(summary: Option<Reading>, pools: Option<Reading>, now: i64) -> Option<Reading> {
     let (mut r, pools) = match (summary, pools) {
         (Some(s), Some(p)) => (s, p),
@@ -331,11 +343,8 @@ fn merge_quota(summary: Option<Reading>, pools: Option<Reading>, now: i64) -> Op
         let Some(live) = pools.get(key).filter(|w| w.resets_at > now) else { continue };
         match r.windows.iter_mut().find(|(k, _)| k == key) {
             Some((_, w)) => {
-                let elapsed = w.resets_at > 0 && w.resets_at <= now;
-                if elapsed || live.used > w.effective(now) {
+                if w.resets_at <= now || live.used > w.effective(now) {
                     *w = live;
-                } else if w.resets_at == 0 {
-                    w.resets_at = live.resets_at;
                 }
             }
             None => r.windows.push((key.to_owned(), live)),
@@ -442,6 +451,11 @@ mod tests {
         let summary = reading(&[(AG_GEMINI, 100.0, 900)]);
         let pools = reading(&[(AG_GEMINI, 0.5, 19_000)]);
         assert_eq!(merge_quota(Some(summary), Some(pools), now).unwrap().get(AG_GEMINI), Some(Window::pct(0.5, 19_000)));
+        // An exhausted summary window with no reset (fraction and resetTime both
+        // omitted) also takes the pool whole instead of borrowing its reset.
+        let summary = reading(&[(AG_GEMINI, 100.0, 0)]);
+        let pools = reading(&[(AG_GEMINI, 0.0, 19_000)]);
+        assert_eq!(merge_quota(Some(summary), Some(pools), now).unwrap().get(AG_GEMINI), Some(Window::pct(0.0, 19_000)));
         // A current summary window with more usage keeps its own pair.
         let summary = reading(&[(AG_GEMINI, 40.0, 18_000)]);
         let pools = reading(&[(AG_GEMINI, 30.0, 19_000)]);
