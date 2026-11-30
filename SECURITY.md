@@ -2,9 +2,10 @@
 
 ## How Limitbar handles credentials
 
-- **Built-in providers** read the sign-in files the Claude Code, Codex, Grok
-  Build and Cursor Agent CLIs already store, read-only. Limitbar never
-  refreshes, rotates or writes them.
+- **Built-in providers** read the sign-ins the Claude Code, Codex, Grok
+  Build, Cursor Agent and Antigravity (`agy`) CLIs already store, read-only:
+  their sign-in files, and for Antigravity also Windows Credential Manager
+  (`gemini:antigravity`). Limitbar never refreshes, rotates or writes them.
 - **Custom providers** read secrets only through `vars`: environment variables,
   files, Windows Credential Manager or a command, at the moment a request is
   made. Prefer Credential Manager over plain files.

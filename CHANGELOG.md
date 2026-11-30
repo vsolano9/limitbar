@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.5.0 - 2026-11-30
+
+- **Antigravity weekly and 5-hour quotas**: `AG` now draws the Gemini weekly pool (`wk`, window key `weekly`) above the Gemini 5-hour pool, whose tag changes from `gem` to `5h` (the window key stays `gemini` for scripts that read Limitbar's state). The Claude and GPT-OSS pools show as `3p` (5-hour) and, in the tooltip and `--probe`, `3pw` (weekly, key `partner_weekly`). Default bars are `wk`, `5h` and `3p`; `wk` and `3p` appear only when reported.
+  - Readings come from `v1internal:retrieveUserQuotaSummary`, the endpoint `agy /usage` uses. `fetchAvailableModels` is asked only when the summary fails, leaves out the Gemini 5-hour pool or its reset time, and the higher of the two 5-hour readings wins.
+  - An HTTP 429 from either endpoint backs off the whole source until `Retry-After`, instead of publishing a partial reading as fresh.
+- **Docking from another desktop**: when Limitbar is started from a hidden or sandboxed desktop (for example by an agent tool), it now starts again on the desktop that holds the taskbar instead of running invisibly. `--exit` and a second launch find the running widget on any desktop of the session.
+- `install.ps1` stops the running copy with the new exe's `--exit` and starts the new one through the signed-in user's Explorer, falling back to a direct start on the default desktop.
+- Docs list Antigravity among the built-in providers, the `"auto"` sources and the default labels, and the schema names the Antigravity window keys.
+
 ## 2.4.1 - 2026-11-26
 
 - **Antigravity file-storage & T3 Code profiles**: `antigravity` now also reads read-only OAuth tokens from `<dir>\antigravity-cli\antigravity-oauth-token` and `<T3CODE_HOME|~/.t3>\userdata\providers\antigravity\*\antigravity-acp\antigravity-oauth-token` beside Windows Credential Manager (`gemini:antigravity`), picking the freshest non-expired token by `token.expiry` (and its matching `default_project_id.txt`). This keeps `AG` usage fresh when Antigravity runs under T3 Code's file-storage ACP profiles without needing standalone `agy` to refresh Credential Manager.

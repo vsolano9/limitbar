@@ -1,11 +1,11 @@
 # Providers
 
 A *source* is one block on the taskbar. Its *provider* is where the numbers
-come from. Limitbar has four built-in providers, three generic ones that
+come from. Limitbar has five built-in providers, three generic ones that
 let you add any service, script or file without rebuilding anything, and one
 that measures the PC itself.
 
-- [Built-in providers](#built-in-providers): Claude, Codex, Grok, Cursor
+- [Built-in providers](#built-in-providers): Claude, Codex, Grok, Cursor, Antigravity
 - [`http`](#http): call any JSON endpoint and map fields to bars
 - [`command`](#command): run any program that prints Limitbar's JSON
 - [`file`](#file): read Limitbar's JSON from a file another tool writes

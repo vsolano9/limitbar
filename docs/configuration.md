@@ -45,6 +45,9 @@ position in the list:
 - **Codex**: `%CODEX_HOME%` or `~\.codex`
 - **Grok Build**: `~\.grok`
 - **Cursor Agent**: `%APPDATA%\Cursor`
+- **Antigravity**: `~\.gemini`, when `agy`'s sign-in is in Windows Credential
+  Manager (`gemini:antigravity`), in `~\.gemini\antigravity-cli`, or in a
+  T3 Code Antigravity profile
 
 A provider you list yourself is not added again by `"auto"`, so you can list
 one to restyle it and keep `"auto"` for the rest. Set `"enabled": false` to hide
@@ -65,7 +68,7 @@ Without `"auto"`, only the sources you list are shown.
 | Option | Meaning |
 |---|---|
 | `provider` | Required. `claude`, `codex`, `grok`, `cursor`, `antigravity`, `http`, `command`, `file` or `system`. (`kind` is accepted too.) |
-| `label` | Short tag on the taskbar. Built-ins default to `CL`, `CX`, `GK`, `CU`, system sources to `PC`; custom sources to the first two letters of `name`. |
+| `label` | Short tag on the taskbar. Built-ins default to `CL`, `CX`, `GK`, `CU`, `AG`, system sources to `PC`; custom sources to the first two letters of `name`. |
 | `name` | Name at the top of the tooltip. |
 | `id` | Key for the cached values. Defaults to `name` in lower case without spaces; change it only to keep history when renaming. |
 | `color` | Accent colour: `"#RRGGBB"` (also `#RGB`, `#RRGGBBAA`), or `{ "dark": "#…", "light": "#…" }` for a different shade on a light taskbar. Custom sources get a colour from a built-in palette. |

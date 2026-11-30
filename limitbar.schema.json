@@ -72,7 +72,7 @@
     },
     "bar": {
       "oneOf": [
-        { "type": "string", "description": "Window key, e.g. five_hour, weekly, monthly, auto, api, or a custom key." },
+        { "type": "string", "description": "Window key, e.g. five_hour, weekly, monthly, auto, api, gemini, partner, partner_weekly, or a custom key." },
         {
           "type": "object",
           "properties": {
