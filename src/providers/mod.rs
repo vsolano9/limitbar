@@ -54,6 +54,9 @@ pub struct Profile {
     /// Fingerprint (memory only) of the account `plan` and `email` belong to,
     /// for providers that rotate between sign-ins; `None` while seeded from cache.
     plan_owner: Option<u64>,
+    /// Fingerprint (memory only) of the sign-in that last supplied `plan`, so
+    /// the same token under another project keeps them.
+    plan_token: Option<u64>,
 }
 
 impl Profile {

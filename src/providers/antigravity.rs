@@ -124,7 +124,8 @@ fn collect_candidates(dir: &Path) -> (Vec<Candidate>, bool, bool) {
 
 /// Drops repeats of the same request (token and project), keeping the first
 /// and any account name a repeat carries. The same token with another project
-/// stays a separate candidate: the project decides which quota answers.
+/// stays a separate candidate (the project decides which quota answers) but
+/// shares the account name: one token is one account.
 fn dedup_requests(candidates: Vec<Candidate>) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::with_capacity(candidates.len());
     for c in candidates {
@@ -135,6 +136,11 @@ fn dedup_requests(candidates: Vec<Candidate>) -> Vec<Candidate> {
                 }
             }
             None => out.push(c),
+        }
+    }
+    for i in 0..out.len() {
+        if out[i].email.is_none() {
+            out[i].email = out.iter().find(|o| o.token == out[i].token && o.email.is_some()).and_then(|o| o.email.clone());
         }
     }
     out
@@ -293,26 +299,35 @@ fn request_fingerprint(token: &str, project: Option<&str>) -> u64 {
 
 /// Keeps the plan (and the account name) with the account that supplied it.
 /// The account is the sign-in's email when it has one (so a refreshed token of
-/// the same account keeps its plan), else the sign-in itself. Values seeded
+/// the same account keeps its plan), else the sign-in itself; the same token
+/// under another project, named or not, is the same account. Values seeded
 /// from the cache belong to the cached email. On a change of account the old
 /// plan is dropped until this account's own plan request answers.
 /// Blank account names count as none.
-fn adopt_account(profile: &mut Profile, email: Option<&str>, print: u64) {
+fn adopt_account(profile: &mut Profile, email: Option<&str>, token_print: u64) {
     let email = email.and_then(non_empty);
-    let owner = email.map_or(print, |e| fingerprint(&e.to_lowercase()));
-    if profile.plan_owner != Some(owner) {
-        let cached = profile.email.as_deref().and_then(non_empty);
-        let seeded_same = profile.plan_owner.is_none() && email.zip(cached).is_some_and(|(e, c)| c.eq_ignore_ascii_case(e));
-        if !seeded_same {
-            profile.plan = None;
-            profile.plan_checked = false;
-            profile.email = None;
+    let email_owner = email.map(|e| fingerprint(&e.to_lowercase()));
+    let cached = profile.email.as_deref().and_then(non_empty);
+    let same_token = profile.plan_token == Some(token_print);
+    let same = match email {
+        Some(e) => {
+            profile.plan_owner == email_owner
+                || (profile.plan_owner.is_none() && cached.is_some_and(|c| c.eq_ignore_ascii_case(e)))
+                || (same_token && cached.is_none() && profile.plan_owner == Some(token_print))
         }
-        profile.plan_owner = Some(owner);
+        None => same_token || profile.plan_owner == Some(token_print),
+    };
+    if !same {
+        profile.plan = None;
+        profile.plan_checked = false;
+        profile.email = None;
+        profile.plan_owner = email_owner.or(Some(token_print));
     }
     if let Some(e) = email {
         profile.email = Some(e.to_owned());
+        profile.plan_owner = email_owner;
     }
+    profile.plan_token = Some(token_print);
 }
 
 fn reject(rejected: &mut Vec<u64>, print: u64) {
@@ -674,6 +689,52 @@ mod tests {
         let cached = Reading { email: Some("  ".into()), plan: Some("".into()), ..Reading::new(0) };
         let p = Profile::from_cache(Some(&cached));
         assert_eq!((p.email, p.plan), (None, None));
+    }
+
+    #[test]
+    fn one_token_is_one_account_across_projects() {
+        let held = |email: Option<&str>, owner: u64| Profile {
+            email: email.map(Into::into),
+            plan: Some("Google AI Ultra".into()),
+            plan_checked: true,
+            plan_owner: Some(owner),
+            plan_token: Some(fingerprint("tokA")),
+            ..Profile::default()
+        };
+        fn kept(p: &Profile) -> (Option<&str>, bool, Option<&str>) {
+            (p.plan.as_deref(), p.plan_checked, p.email.as_deref())
+        }
+        // Named copy (p1) then the same token's unnamed copy (p2): name and plan stay.
+        let mut p = held(Some("a@x.com"), fingerprint("a@x.com"));
+        adopt_account(&mut p, None, fingerprint("tokA"));
+        assert_eq!(kept(&p), (Some("Google AI Ultra"), true, Some("a@x.com")));
+        // Unnamed first, then the same token named: the name is added, the plan stays.
+        let mut p = held(None, fingerprint("tokA"));
+        adopt_account(&mut p, Some("a@x.com"), fingerprint("tokA"));
+        assert_eq!(kept(&p), (Some("Google AI Ultra"), true, Some("a@x.com")));
+        assert_eq!(p.plan_owner, Some(fingerprint("a@x.com")));
+        // The same token now naming another account: a different account.
+        let mut p = held(Some("a@x.com"), fingerprint("a@x.com"));
+        adopt_account(&mut p, Some("b@x.com"), fingerprint("tokA"));
+        assert_eq!(kept(&p), (None, false, Some("b@x.com")));
+        // Another anonymous token, or another token after a named one: cleared.
+        let mut p = held(None, fingerprint("tokA"));
+        adopt_account(&mut p, None, fingerprint("tokB"));
+        assert_eq!(kept(&p), (None, false, None));
+        let mut p = held(Some("a@x.com"), fingerprint("a@x.com"));
+        adopt_account(&mut p, None, fingerprint("tokB"));
+        assert_eq!(kept(&p), (None, false, None));
+    }
+
+    #[test]
+    fn a_token_shares_its_account_name_across_projects() {
+        let r = dedup_requests(vec![
+            cand_in("tokA", Some("p1"), None),
+            cand_in("tokA", Some("p2"), Some("a@x.com")),
+            cand_in("tokB", Some("p1"), None),
+        ]);
+        let got: Vec<_> = r.iter().map(|c| (c.token.as_str(), c.project.as_deref(), c.email.as_deref())).collect();
+        assert_eq!(got, [("tokA", Some("p1"), Some("a@x.com")), ("tokA", Some("p2"), Some("a@x.com")), ("tokB", Some("p1"), None)]);
     }
 
     #[test]
