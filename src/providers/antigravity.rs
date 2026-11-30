@@ -303,9 +303,10 @@ fn parse_models(v: &Value, now: i64) -> Option<Reading> {
 
 /// Combines `retrieveUserQuotaSummary` with `fetchAvailableModels` when the
 /// fallback ran (missing `gemini`, untouched 5-hour bucket without `resetTime`,
-/// or summary failure). Weekly windows come only from the summary; 5-hour pools
-/// take any missing pool or missing future reset timestamp from `pools` (and
-/// adopt higher live usage when `pools` has a future reset).
+/// or summary failure). Weekly windows come only from the summary. A 5-hour pool
+/// with a future reset in `pools` fills a missing pool, replaces a summary window
+/// whose reset has passed (usage and reset stay one pair), wins when it reports
+/// more usage, and otherwise only lends its reset to an untouched window.
 fn merge_quota(summary: Option<Reading>, pools: Option<Reading>, now: i64) -> Option<Reading> {
     let (mut r, pools) = match (summary, pools) {
         (Some(s), Some(p)) => (s, p),
@@ -315,9 +316,10 @@ fn merge_quota(summary: Option<Reading>, pools: Option<Reading>, now: i64) -> Op
         let Some(live) = pools.get(key).filter(|w| w.resets_at > now) else { continue };
         match r.windows.iter_mut().find(|(k, _)| k == key) {
             Some((_, w)) => {
-                if live.used > w.effective(now) {
+                let elapsed = w.resets_at > 0 && w.resets_at <= now;
+                if elapsed || live.used > w.effective(now) {
                     *w = live;
-                } else if w.resets_at <= now {
+                } else if w.resets_at == 0 {
                     w.resets_at = live.resets_at;
                 }
             }
@@ -416,6 +418,19 @@ mod tests {
         let summary = reading(&[(AG_GEMINI, 0.0, 19_000)]);
         let pools = reading(&[(AG_GEMINI, 34.3, 900)]);
         assert_eq!(merge_quota(Some(summary), Some(pools), now).unwrap().get(AG_GEMINI), Some(Window::pct(0.0, 19_000)));
+
+        // A summary window whose reset has passed takes the fresh pool as a pair,
+        // never the old usage with the new reset (100% would read as exhausted).
+        let summary = reading(&[(AG_GEMINI, 100.0, 900)]);
+        let pools = reading(&[(AG_GEMINI, 0.0, 19_000)]);
+        assert_eq!(merge_quota(Some(summary), Some(pools), now).unwrap().get(AG_GEMINI), Some(Window::pct(0.0, 19_000)));
+        let summary = reading(&[(AG_GEMINI, 100.0, 900)]);
+        let pools = reading(&[(AG_GEMINI, 0.5, 19_000)]);
+        assert_eq!(merge_quota(Some(summary), Some(pools), now).unwrap().get(AG_GEMINI), Some(Window::pct(0.5, 19_000)));
+        // A current summary window with more usage keeps its own pair.
+        let summary = reading(&[(AG_GEMINI, 40.0, 18_000)]);
+        let pools = reading(&[(AG_GEMINI, 30.0, 19_000)]);
+        assert_eq!(merge_quota(Some(summary), Some(pools), now).unwrap().get(AG_GEMINI), Some(Window::pct(40.0, 18_000)));
 
         // Either endpoint alone.
         let summary = reading(&[(WEEKLY, 51.0, 605_800), (AG_GEMINI, 18.0, 19_000)]);
