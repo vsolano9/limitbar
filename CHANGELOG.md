@@ -3,10 +3,11 @@
 ## 2.5.0 - 2026-11-30
 
 - **Antigravity weekly and 5-hour quotas**: `AG` now draws the Gemini weekly pool (`wk`, window key `weekly`) above the Gemini 5-hour pool, whose tag changes from `gem` to `5h` (the window key stays `gemini` for scripts that read Limitbar's state). The Claude and GPT-OSS pools show as `3p` (5-hour) and, in the tooltip and `--probe`, `3pw` (weekly, key `partner_weekly`). Default bars are `wk`, `5h` and `3p`; `wk` and `3p` appear only when reported.
-  - Readings come from `v1internal:retrieveUserQuotaSummary`, the endpoint `agy /usage` uses. `fetchAvailableModels` is asked only when the summary fails, leaves out the Gemini 5-hour pool or its reset time, and the higher of the two 5-hour readings wins.
-  - An HTTP 429 from either endpoint backs off the whole source until `Retry-After`, instead of publishing a partial reading as fresh.
+  - Readings come from `v1internal:retrieveUserQuotaSummary`, the endpoint `agy /usage` uses. `fetchAvailableModels` is asked only when the summary fails (an HTTP 403 from the summary alone included), leaves out the Gemini 5-hour pool or its reset time, or reports a 5-hour window whose reset has passed. The fresher window is then taken whole, usage and reset together, and otherwise the higher of the two 5-hour readings wins.
+  - Each check sends at most two requests; the plan name is looked up on a check that did not need the fallback.
+  - An HTTP 429 from any of these requests backs off the whole source until `Retry-After`, instead of publishing a partial reading as fresh.
 - **Docking from another desktop**: when Limitbar is started from a hidden or sandboxed desktop (for example by an agent tool), it now starts again on the desktop that holds the taskbar instead of running invisibly. `--exit` and a second launch find the running widget on any desktop of the session.
-- `install.ps1` stops the running copy with the new exe's `--exit` and starts the new one through the signed-in user's Explorer, falling back to a direct start on the default desktop.
+- `install.ps1` stops the running copy with the new exe's `--exit` and starts the new one through the signed-in user's Explorer, falling back to a direct start on the default desktop. It waits only for copies in the current Windows session, so another signed-in user's widget no longer blocks an install.
 - `--version` and `--help` no longer panic when their output pipe is closed early (for example when PowerShell captures a windowed app's output), matching `--probe`.
 - Docs list Antigravity among the built-in providers, the `"auto"` sources and the default labels, and the schema names the Antigravity window keys.
 
