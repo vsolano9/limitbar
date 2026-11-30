@@ -646,7 +646,8 @@ mod tests {
             cand_in("other", Some("p1"), None),
         ]);
         let got: Vec<_> = r.iter().map(|c| (c.token.as_str(), c.project.as_deref(), c.email.as_deref())).collect();
-        assert_eq!(got, [("tok", Some("p1"), Some("a@x.com")), ("tok", Some("p2"), None), ("other", Some("p1"), None)]);
+        // The account name also reaches the token's other project; another token never gets it.
+        assert_eq!(got, [("tok", Some("p1"), Some("a@x.com")), ("tok", Some("p2"), Some("a@x.com")), ("other", Some("p1"), None)]);
     }
 
     #[test]
@@ -662,9 +663,10 @@ mod tests {
         let mut p = checked("Google AI Ultra", Some(fingerprint("a@x.com")), "a@x.com");
         adopt_account(&mut p, Some("A@x.com"), fingerprint("token-a-v2"));
         assert_eq!((p.plan.as_deref(), p.plan_checked), (Some("Google AI Ultra"), true));
-        // Another account: the old plan and name are dropped until its own plan answers.
+        // Another account: the old plan is dropped until its own plan answers,
+        // and the new account's name replaces the old one.
         adopt_account(&mut p, Some("b@x.com"), fingerprint("token-b"));
-        assert_eq!((p.plan.as_deref(), p.plan_checked, p.email.as_deref()), (None, false, None));
+        assert_eq!((p.plan.as_deref(), p.plan_checked, p.email.as_deref()), (None, false, Some("b@x.com")));
         // Seeded from the cache: kept for the cached account only.
         let mut p = checked("Google AI Ultra", None, "a@x.com");
         adopt_account(&mut p, Some("a@x.com"), fingerprint("token-a"));
