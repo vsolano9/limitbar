@@ -59,11 +59,10 @@ fn t3_token_paths() -> Vec<PathBuf> {
 
 fn read_project_id(primary_dir: &Path, fallback_dir: &Path) -> Option<String> {
     for base in [primary_dir, fallback_dir] {
-        if let Ok(s) = std::fs::read_to_string(base.join("cache").join("default_project_id.txt")) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
+        if let Ok(s) = std::fs::read_to_string(base.join("cache").join("default_project_id.txt"))
+            && let Some(id) = non_empty(s.strip_prefix('\u{feff}').unwrap_or(&s))
+        {
+            return Some(id.to_owned());
         }
     }
     None
@@ -73,7 +72,8 @@ struct Candidate {
     token: String,
     email: Option<String>,
     expiry: Option<i64>,
-    project_dir: PathBuf,
+    /// The project the quota requests name, resolved once per check.
+    project: Option<String>,
 }
 
 fn collect_candidates(dir: &Path) -> (Vec<Candidate>, bool, bool) {
@@ -113,13 +113,31 @@ fn collect_candidates(dir: &Path) -> (Vec<Candidate>, bool, bool) {
             token: token.to_owned(),
             email: auth["id_token_email"].as_str().and_then(non_empty).map(str::to_owned),
             expiry,
-            project_dir,
+            project: read_project_id(&project_dir, &cli_dir),
         });
     }
     // Prefer the token with the latest known expiry so a live T3 or CLI sign-in
     // wins over a stale one.
     fresh.sort_by(|a, b| b.expiry.unwrap_or(i64::MIN).cmp(&a.expiry.unwrap_or(i64::MIN)));
-    (fresh, saw_expired, saw_bad_json)
+    (dedup_requests(fresh), saw_expired, saw_bad_json)
+}
+
+/// Drops repeats of the same request (token and project), keeping the first
+/// and any account name a repeat carries. The same token with another project
+/// stays a separate candidate: the project decides which quota answers.
+fn dedup_requests(candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        match out.iter_mut().find(|o| o.token == c.token && o.project == c.project) {
+            Some(first) => {
+                if first.email.is_none() {
+                    first.email = c.email;
+                }
+            }
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 /// Whether `agy` (standalone or in a T3 profile) has stored a sign-in on this PC.
@@ -140,7 +158,6 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         }
         return Err(Outcome::Failed("Antigravity is not signed in (run agy)".into()));
     }
-    let fallback_dir = dir.join("antigravity-cli");
     let candidates = rotate_rejected(candidates, &mut profile.rejected);
     let mut last_idle: Option<Outcome> = None;
     // At most two requests per check, across every sign-in tried. Sign-ins the
@@ -163,8 +180,7 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         };
 
         let at = now();
-        let project = read_project_id(&cand.project_dir, &fallback_dir);
-        let body = project.map_or_else(|| serde_json::json!({}), |p| serde_json::json!({ "project": p }));
+        let body = cand.project.as_deref().map_or_else(|| serde_json::json!({}), |p| serde_json::json!({ "project": p }));
 
         // 401 means this sign-in is rejected: try the next one. A 403 can be
         // specific to the summary endpoint, so `fetchAvailableModels` still gets
@@ -231,7 +247,7 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
             }
         };
 
-        adopt_account(profile, cand.email.as_deref(), print);
+        adopt_account(profile, cand.email.as_deref(), fingerprint(&cand.token));
 
         // The plan waits for a check with a request to spare (one that did not
         // need the fallback). Its 429 backs off the source like the others.
@@ -267,6 +283,14 @@ fn fingerprint(token: &str) -> u64 {
     h.finish()
 }
 
+/// Fingerprint of one quota request (sign-in and project), kept only in memory.
+fn request_fingerprint(token: &str, project: Option<&str>) -> u64 {
+    let mut h = DefaultHasher::new();
+    token.hash(&mut h);
+    project.hash(&mut h);
+    h.finish()
+}
+
 /// Keeps the plan (and the account name) with the account that supplied it.
 /// The account is the sign-in's email when it has one (so a refreshed token of
 /// the same account keeps its plan), else the sign-in itself. Values seeded
@@ -297,15 +321,15 @@ fn reject(rejected: &mut Vec<u64>, print: u64) {
     }
 }
 
-/// Puts sign-ins rejected in earlier checks after the others (keeping the
-/// expiry order within each group) and forgets fingerprints that no longer
-/// match a sign-in. Once every sign-in has been rejected they all get a fresh
-/// try, so a temporary refusal recovers.
+/// Puts requests (sign-in and project) rejected in earlier checks after the
+/// others (keeping the expiry order within each group) and forgets
+/// fingerprints that no longer match a request. Once every request has been
+/// rejected they all get a fresh try, so a temporary refusal recovers.
 fn rotate_rejected(candidates: Vec<Candidate>, rejected: &mut Vec<u64>) -> Vec<(Candidate, u64)> {
     let printed: Vec<(Candidate, u64)> = candidates
         .into_iter()
         .map(|c| {
-            let p = fingerprint(&c.token);
+            let p = request_fingerprint(&c.token, c.project.as_deref());
             (c, p)
         })
         .collect();
@@ -565,19 +589,49 @@ mod tests {
         assert!(merge_quota(None, None, now).is_none());
     }
 
+    fn cand_in(token: &str, project: Option<&str>, email: Option<&str>) -> Candidate {
+        Candidate { token: token.into(), email: email.map(Into::into), expiry: None, project: project.map(Into::into) }
+    }
+
     #[test]
     fn rejected_sign_ins_go_last_and_recover() {
-        let cand = |t: &str| Candidate { token: t.into(), email: None, expiry: None, project_dir: PathBuf::new() };
+        let cand = |t: &str| cand_in(t, None, None);
+        let req = |t: &str| request_fingerprint(t, None);
         let order = |r: &[(Candidate, u64)]| r.iter().map(|(c, _)| c.token.clone()).collect::<Vec<_>>();
-        let mut rejected = vec![fingerprint("a"), fingerprint("gone")];
+        let mut rejected = vec![req("a"), req("gone")];
         let r = rotate_rejected(vec![cand("a"), cand("b"), cand("c")], &mut rejected);
         assert_eq!(order(&r), ["b", "c", "a"]);
-        assert_eq!(rejected, [fingerprint("a")]);
+        assert_eq!(rejected, [req("a")]);
         // Every sign-in rejected: all get a fresh try in expiry order.
-        let mut rejected = vec![fingerprint("a"), fingerprint("b")];
+        let mut rejected = vec![req("a"), req("b")];
         let r = rotate_rejected(vec![cand("a"), cand("b")], &mut rejected);
         assert_eq!(order(&r), ["a", "b"]);
         assert!(rejected.is_empty());
+    }
+
+    #[test]
+    fn one_token_with_several_projects_rotates_per_project() {
+        let projects = |r: &[(Candidate, u64)]| r.iter().map(|(c, _)| c.project.clone()).collect::<Vec<_>>();
+        let all = || vec![cand_in("tok", Some("p1"), None), cand_in("tok", Some("p2"), None), cand_in("tok", None, None)];
+        let mut rejected = vec![request_fingerprint("tok", Some("p1"))];
+        let r = rotate_rejected(all(), &mut rejected);
+        assert_eq!(projects(&r), [Some("p2".into()), None, Some("p1".into())]);
+        let mut rejected = vec![request_fingerprint("tok", Some("p1")), request_fingerprint("tok", Some("p2"))];
+        let r = rotate_rejected(all(), &mut rejected);
+        assert_eq!(projects(&r), [None, Some("p1".into()), Some("p2".into())]);
+        assert_ne!(request_fingerprint("tok", None), request_fingerprint("tok", Some("p1")));
+    }
+
+    #[test]
+    fn identical_requests_are_merged() {
+        let r = dedup_requests(vec![
+            cand_in("tok", Some("p1"), None),
+            cand_in("tok", Some("p2"), None),
+            cand_in("tok", Some("p1"), Some("a@x.com")),
+            cand_in("other", Some("p1"), None),
+        ]);
+        let got: Vec<_> = r.iter().map(|c| (c.token.as_str(), c.project.as_deref(), c.email.as_deref())).collect();
+        assert_eq!(got, [("tok", Some("p1"), Some("a@x.com")), ("tok", Some("p2"), None), ("other", Some("p1"), None)]);
     }
 
     #[test]
@@ -603,6 +657,12 @@ mod tests {
         let mut p = checked("Google AI Ultra", None, "a@x.com");
         adopt_account(&mut p, None, fingerprint("token-c"));
         assert_eq!(p.plan, None);
+        // The same anonymous sign-in moving to another project keeps its plan:
+        // the plan follows the sign-in, not the project.
+        let mut p = checked("Google AI Ultra", Some(fingerprint("tok")), "");
+        p.email = None;
+        adopt_account(&mut p, None, fingerprint("tok"));
+        assert_eq!((p.plan.as_deref(), p.plan_checked), (Some("Google AI Ultra"), true));
         // Blank account names are no account: two sign-ins with "" stay apart,
         // and a blank cached name never matches.
         let mut p = checked("Google AI Ultra", Some(fingerprint("token-a")), "");
