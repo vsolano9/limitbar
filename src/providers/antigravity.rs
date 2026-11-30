@@ -197,11 +197,17 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
             },
         };
 
-        if !profile.plan_checked
-            && let Ok(v) = json_body(call("loadCodeAssist", &serde_json::json!({ "metadata": { "ideType": "ANTIGRAVITY" } })), IDLE)
-        {
-            profile.plan = plan(&v).or(profile.plan.take());
-            profile.plan_checked = true;
+        // At most two requests per check: the plan waits for a check that did
+        // not need the fallback. Its 429 backs off the source like the others.
+        if !profile.plan_checked && !need_pools {
+            match json_body(call("loadCodeAssist", &serde_json::json!({ "metadata": { "ideType": "ANTIGRAVITY" } })), IDLE) {
+                Ok(v) => {
+                    profile.plan = plan(&v).or(profile.plan.take());
+                    profile.plan_checked = true;
+                }
+                Err(Outcome::Limited(until)) => return Err(Outcome::Limited(until)),
+                Err(_) => {}
+            }
         }
         r.email = cand.email.or_else(|| profile.email.clone());
         r.plan = profile.plan.clone();
