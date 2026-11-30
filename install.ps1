@@ -17,11 +17,18 @@ $dest = Join-Path $env:LOCALAPPDATA 'Programs\Limitbar'
 $installed = Join-Path $dest 'limitbar.exe'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
+# Limitbar copies in this Windows session only; another signed-in user's widget
+# is theirs and must neither block nor satisfy this install.
+function Get-SessionLimitbar {
+    $session = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+    @(Get-Process limitbar -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })
+}
+
 function Stop-Limitbar([string]$StopExe = $installed) {
     if ($StopExe -and (Test-Path $StopExe)) { & $StopExe --exit }
     $deadline = (Get-Date).AddSeconds(5)
-    while ((Get-Process limitbar -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
-    if (Get-Process limitbar -ErrorAction SilentlyContinue) {
+    while ((Get-SessionLimitbar) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    if (Get-SessionLimitbar) {
         throw 'Existing limitbar.exe did not exit within 5 seconds.'
     }
 }
@@ -131,8 +138,8 @@ public static class LimitbarDesktopLaunch {
         }
     }
     $deadline = (Get-Date).AddSeconds(10)
-    while (-not (Get-Process limitbar -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
-    if (-not (Get-Process limitbar -ErrorAction SilentlyContinue)) {
+    while (-not (Get-SessionLimitbar) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    if (-not (Get-SessionLimitbar)) {
         if (-not [LimitbarDesktopLaunch]::Start($Target, "`"$Target`"", 'WinSta0\Default')) {
             Start-Process $Target
         }
