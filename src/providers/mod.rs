@@ -48,11 +48,14 @@ pub struct Profile {
     pub email: Option<String>,
     pub plan: Option<String>,
     plan_checked: bool,
+    /// Fingerprints (non-reversible hashes, memory only) of sign-ins the
+    /// provider rejected in earlier rounds, tried after the others.
+    rejected: Vec<u64>,
 }
 
 impl Profile {
     pub fn from_cache(r: Option<&Reading>) -> Profile {
-        Profile { email: r.and_then(|r| r.email.clone()), plan: r.and_then(|r| r.plan.clone()), plan_checked: false }
+        Profile { email: r.and_then(|r| r.email.clone()), plan: r.and_then(|r| r.plan.clone()), ..Profile::default() }
     }
 }
 

@@ -20,6 +20,8 @@
 //! Undocumented: every field is optional.
 
 use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -134,10 +136,12 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         return Err(Outcome::Failed("Antigravity is not signed in (run agy)".into()));
     }
     let fallback_dir = dir.join("antigravity-cli");
+    let candidates = rotate_rejected(candidates, &mut profile.rejected);
     let mut last_idle: Option<Outcome> = None;
-    // At most two requests per check, across every sign-in tried.
+    // At most two requests per check, across every sign-in tried. Sign-ins the
+    // provider rejected go last, so a later check reaches the next one.
     let budget = Cell::new(REQUESTS_PER_CHECK);
-    for cand in candidates {
+    for (cand, print) in candidates {
         if budget.get() == 0 {
             break;
         }
@@ -166,6 +170,7 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         let summary = match &summary_resp {
             Err(Outcome::Idle(msg)) if !summary_forbidden => {
                 last_idle = Some(Outcome::Idle(msg.clone()));
+                reject(&mut profile.rejected, print);
                 continue;
             }
             Err(Outcome::Limited(until)) => return Err(Outcome::Limited(*until)),
@@ -178,7 +183,8 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         // or omitted its 5-hour `resetTime` because the window is untouched
         // (downstream consumers expect a future reset timestamp on `gemini`).
         let need_pools = summary.as_ref().and_then(|r| r.get(AG_GEMINI)).is_none_or(|w| w.resets_at <= at);
-        let pools = if need_pools && budget.get() > 0 {
+        let pools_tried = need_pools && budget.get() > 0;
+        let pools = if pools_tried {
             let models = json_body(call("fetchAvailableModels", &body), IDLE);
             if let Err(Outcome::Limited(until)) = models {
                 return Err(Outcome::Limited(until));
@@ -187,6 +193,7 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
                 Ok(ref v) => parse_models(v, at),
                 Err(Outcome::Idle(msg)) if summary.is_none() => {
                     last_idle = Some(Outcome::Idle(msg));
+                    reject(&mut profile.rejected, print);
                     continue;
                 }
                 Err(other) if summary.is_none() => return Err(other),
@@ -199,8 +206,13 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         let mut r = match merge_quota(summary, pools, at) {
             Some(r) => r,
             None => match summary_resp {
+                // A summary 403 whose fallback had no request left stays
+                // untried, so the next check gives it the fallback first.
                 Err(Outcome::Idle(msg)) => {
                     last_idle = Some(Outcome::Idle(msg));
+                    if need_pools && pools_tried {
+                        reject(&mut profile.rejected, print);
+                    }
                     continue;
                 }
                 Err(other) => return Err(other),
@@ -222,9 +234,44 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         }
         r.email = cand.email.or_else(|| profile.email.clone());
         r.plan = profile.plan.clone();
+        profile.rejected.retain(|p| *p != print);
         return Ok(r);
     }
     Err(last_idle.unwrap_or_else(|| Outcome::Idle(IDLE.into())))
+}
+
+/// Non-reversible fingerprint of a sign-in, kept only in memory.
+fn fingerprint(token: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    token.hash(&mut h);
+    h.finish()
+}
+
+fn reject(rejected: &mut Vec<u64>, print: u64) {
+    if !rejected.contains(&print) {
+        rejected.push(print);
+    }
+}
+
+/// Puts sign-ins rejected in earlier checks after the others (keeping the
+/// expiry order within each group) and forgets fingerprints that no longer
+/// match a sign-in. Once every sign-in has been rejected they all get a fresh
+/// try, so a temporary refusal recovers.
+fn rotate_rejected(candidates: Vec<Candidate>, rejected: &mut Vec<u64>) -> Vec<(Candidate, u64)> {
+    let printed: Vec<(Candidate, u64)> = candidates
+        .into_iter()
+        .map(|c| {
+            let p = fingerprint(&c.token);
+            (c, p)
+        })
+        .collect();
+    rejected.retain(|r| printed.iter().any(|(_, p)| p == r));
+    if printed.iter().all(|(_, p)| rejected.contains(p)) {
+        rejected.clear();
+    }
+    let (mut order, last): (Vec<_>, Vec<_>) = printed.into_iter().partition(|(_, p)| !rejected.contains(p));
+    order.extend(last);
+    order
 }
 
 /// Maps a quota summary bucket to a Limitbar window key.
@@ -311,6 +358,11 @@ fn parse_models(v: &Value, now: i64) -> Option<Reading> {
         let (Some(left), Some(reset)) = (q["remainingFraction"].as_f64(), q["resetTime"].as_str().and_then(parse_iso8601)) else {
             continue;
         };
+        // A model row whose window already reset is stale; it must not hide a
+        // current row of the same pool.
+        if reset <= now {
+            continue;
+        }
         let pool = &mut pools[usize::from(!id.starts_with("gemini"))];
         *pool = Some(match *pool {
             Some((l, r)) => (l.min(left), r.min(reset)),
@@ -470,6 +522,21 @@ mod tests {
     }
 
     #[test]
+    fn rejected_sign_ins_go_last_and_recover() {
+        let cand = |t: &str| Candidate { token: t.into(), email: None, expiry: None, project_dir: PathBuf::new() };
+        let order = |r: &[(Candidate, u64)]| r.iter().map(|(c, _)| c.token.clone()).collect::<Vec<_>>();
+        let mut rejected = vec![fingerprint("a"), fingerprint("gone")];
+        let r = rotate_rejected(vec![cand("a"), cand("b"), cand("c")], &mut rejected);
+        assert_eq!(order(&r), ["b", "c", "a"]);
+        assert_eq!(rejected, [fingerprint("a")]);
+        // Every sign-in rejected: all get a fresh try in expiry order.
+        let mut rejected = vec![fingerprint("a"), fingerprint("b")];
+        let r = rotate_rejected(vec![cand("a"), cand("b")], &mut rejected);
+        assert_eq!(order(&r), ["a", "b"]);
+        assert!(rejected.is_empty());
+    }
+
+    #[test]
     fn pools_and_plan() {
         let v: Value = serde_json::from_str(
             r#"{"models":{
@@ -483,6 +550,17 @@ mod tests {
         assert_eq!(r.get(AG_GEMINI), Some(Window::pct(50.0, 18_000)));
         assert_eq!(r.get(AG_PARTNER), Some(Window::pct(0.0, 18_060)));
         assert!(parse_models(&serde_json::json!({"models":{}}), 0).is_none());
+        // A row whose window already reset is stale and never hides a current one.
+        let r = parse_models(&v, 18_000).unwrap();
+        assert_eq!(r.get(AG_GEMINI), None);
+        assert_eq!(r.get(AG_PARTNER), Some(Window::pct(0.0, 18_060)));
+        let v: Value = serde_json::from_str(
+            r#"{"models":{
+                "gemini-3-flash":{"quotaInfo":{"remainingFraction":0.6,"resetTime":"1970-01-01T05:00:00Z"}},
+                "gemini-2.5-pro":{"quotaInfo":{"remainingFraction":0,"resetTime":"1970-01-01T00:00:10Z"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_models(&v, 100).unwrap().get(AG_GEMINI), Some(Window::pct(40.0, 18_000)));
         let p: Value = serde_json::from_str(r#"{"currentTier":{"name":"Antigravity"},"paidTier":{"name":"Google AI Pro"}}"#).unwrap();
         assert_eq!(plan(&p).as_deref(), Some("Google AI Pro"));
     }
