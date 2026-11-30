@@ -220,6 +220,8 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
             },
         };
 
+        adopt_account(profile, cand.email.as_deref(), print);
+
         // The plan waits for a check with a request to spare (one that did not
         // need the fallback). Its 429 backs off the source like the others.
         if !profile.plan_checked && budget.get() > 0 {
@@ -234,7 +236,14 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         }
         r.email = cand.email.or_else(|| profile.email.clone());
         r.plan = profile.plan.clone();
-        profile.rejected.retain(|p| *p != print);
+        // A reading without a current Gemini 5-hour window after the fallback
+        // was asked is still shown, but the next check tries the other sign-ins
+        // first: one of them may report the full quota.
+        if pools_tried && !r.get(AG_GEMINI).is_some_and(|w| w.resets_at > at) {
+            reject(&mut profile.rejected, print);
+        } else {
+            profile.rejected.retain(|p| *p != print);
+        }
         return Ok(r);
     }
     Err(last_idle.unwrap_or_else(|| Outcome::Idle(IDLE.into())))
@@ -245,6 +254,26 @@ fn fingerprint(token: &str) -> u64 {
     let mut h = DefaultHasher::new();
     token.hash(&mut h);
     h.finish()
+}
+
+/// Keeps the plan (and the account name) with the account that supplied it.
+/// The account is the sign-in's email when it has one (so a refreshed token of
+/// the same account keeps its plan), else the sign-in itself. Values seeded
+/// from the cache belong to the cached email. On a change of account the old
+/// plan is dropped until this account's own plan request answers.
+fn adopt_account(profile: &mut Profile, email: Option<&str>, print: u64) {
+    let owner = email.map_or(print, |e| fingerprint(&e.to_lowercase()));
+    if profile.plan_owner == Some(owner) {
+        return;
+    }
+    let seeded_same =
+        profile.plan_owner.is_none() && email.is_some_and(|e| profile.email.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(e)));
+    if !seeded_same {
+        profile.plan = None;
+        profile.plan_checked = false;
+        profile.email = None;
+    }
+    profile.plan_owner = Some(owner);
 }
 
 fn reject(rejected: &mut Vec<u64>, print: u64) {
@@ -534,6 +563,31 @@ mod tests {
         let r = rotate_rejected(vec![cand("a"), cand("b")], &mut rejected);
         assert_eq!(order(&r), ["a", "b"]);
         assert!(rejected.is_empty());
+    }
+
+    #[test]
+    fn plan_follows_its_account() {
+        let checked = |plan: &str, owner: Option<u64>, email: &str| Profile {
+            email: Some(email.into()),
+            plan: Some(plan.into()),
+            plan_checked: true,
+            plan_owner: owner,
+            ..Profile::default()
+        };
+        // Same account, refreshed token: plan kept, no new plan request.
+        let mut p = checked("Google AI Ultra", Some(fingerprint("a@x.com")), "a@x.com");
+        adopt_account(&mut p, Some("A@x.com"), fingerprint("token-a-v2"));
+        assert_eq!((p.plan.as_deref(), p.plan_checked), (Some("Google AI Ultra"), true));
+        // Another account: the old plan and name are dropped until its own plan answers.
+        adopt_account(&mut p, Some("b@x.com"), fingerprint("token-b"));
+        assert_eq!((p.plan.as_deref(), p.plan_checked, p.email.as_deref()), (None, false, None));
+        // Seeded from the cache: kept for the cached account only.
+        let mut p = checked("Google AI Ultra", None, "a@x.com");
+        adopt_account(&mut p, Some("a@x.com"), fingerprint("token-a"));
+        assert_eq!(p.plan.as_deref(), Some("Google AI Ultra"));
+        let mut p = checked("Google AI Ultra", None, "a@x.com");
+        adopt_account(&mut p, None, fingerprint("token-c"));
+        assert_eq!(p.plan, None);
     }
 
     #[test]

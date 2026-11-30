@@ -51,6 +51,9 @@ pub struct Profile {
     /// Fingerprints (non-reversible hashes, memory only) of sign-ins the
     /// provider rejected in earlier rounds, tried after the others.
     rejected: Vec<u64>,
+    /// Fingerprint (memory only) of the account `plan` and `email` belong to,
+    /// for providers that rotate between sign-ins; `None` while seeded from cache.
+    plan_owner: Option<u64>,
 }
 
 impl Profile {
