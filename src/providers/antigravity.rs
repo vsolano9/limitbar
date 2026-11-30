@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::values::credential;
-use super::{Outcome, Profile, expired, json_body, now};
+use super::{Outcome, Profile, expired, json_body, non_empty, now};
 use crate::net::Http;
 use crate::time::parse_iso8601;
 use crate::usage::{AG_GEMINI, AG_PARTNER, AG_PARTNER_WEEKLY, Label, Reading, WEEKLY, Window};
@@ -109,7 +109,12 @@ fn collect_candidates(dir: &Path) -> (Vec<Candidate>, bool, bool) {
             saw_expired = true;
             continue;
         }
-        fresh.push(Candidate { token: token.to_owned(), email: auth["id_token_email"].as_str().map(str::to_owned), expiry, project_dir });
+        fresh.push(Candidate {
+            token: token.to_owned(),
+            email: auth["id_token_email"].as_str().and_then(non_empty).map(str::to_owned),
+            expiry,
+            project_dir,
+        });
     }
     // Prefer the token with the latest known expiry so a live T3 or CLI sign-in
     // wins over a stale one.
@@ -196,7 +201,10 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
                     reject(&mut profile.rejected, print);
                     continue;
                 }
-                Err(other) if summary.is_none() => return Err(other),
+                Err(other) if summary.is_none() => {
+                    reject(&mut profile.rejected, print);
+                    return Err(other);
+                }
                 Err(_) => None,
             }
         } else {
@@ -205,19 +213,22 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
 
         let mut r = match merge_quota(summary, pools, at) {
             Some(r) => r,
-            None => match summary_resp {
-                // A summary 403 whose fallback had no request left stays
-                // untried, so the next check gives it the fallback first.
-                Err(Outcome::Idle(msg)) => {
-                    last_idle = Some(Outcome::Idle(msg));
-                    if need_pools && pools_tried {
-                        reject(&mut profile.rejected, print);
-                    }
-                    continue;
+            None => {
+                // Nothing usable from this sign-in. When its fallback was asked
+                // too, the next check tries the other sign-ins first; one whose
+                // fallback had no request left stays first for it.
+                if pools_tried {
+                    reject(&mut profile.rejected, print);
                 }
-                Err(other) => return Err(other),
-                Ok(_) => return Err(Outcome::Failed("unexpected quota response from Antigravity".into())),
-            },
+                match summary_resp {
+                    Err(Outcome::Idle(msg)) => {
+                        last_idle = Some(Outcome::Idle(msg));
+                        continue;
+                    }
+                    Err(other) => return Err(other),
+                    Ok(_) => return Err(Outcome::Failed("unexpected quota response from Antigravity".into())),
+                }
+            }
         };
 
         adopt_account(profile, cand.email.as_deref(), print);
@@ -234,7 +245,7 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
                 Err(_) => {}
             }
         }
-        r.email = cand.email.or_else(|| profile.email.clone());
+        r.email = profile.email.clone();
         r.plan = profile.plan.clone();
         // A reading without a current Gemini 5-hour window after the fallback
         // was asked is still shown, but the next check tries the other sign-ins
@@ -261,19 +272,23 @@ fn fingerprint(token: &str) -> u64 {
 /// the same account keeps its plan), else the sign-in itself. Values seeded
 /// from the cache belong to the cached email. On a change of account the old
 /// plan is dropped until this account's own plan request answers.
+/// Blank account names count as none.
 fn adopt_account(profile: &mut Profile, email: Option<&str>, print: u64) {
+    let email = email.and_then(non_empty);
     let owner = email.map_or(print, |e| fingerprint(&e.to_lowercase()));
-    if profile.plan_owner == Some(owner) {
-        return;
+    if profile.plan_owner != Some(owner) {
+        let cached = profile.email.as_deref().and_then(non_empty);
+        let seeded_same = profile.plan_owner.is_none() && email.zip(cached).is_some_and(|(e, c)| c.eq_ignore_ascii_case(e));
+        if !seeded_same {
+            profile.plan = None;
+            profile.plan_checked = false;
+            profile.email = None;
+        }
+        profile.plan_owner = Some(owner);
     }
-    let seeded_same =
-        profile.plan_owner.is_none() && email.is_some_and(|e| profile.email.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(e)));
-    if !seeded_same {
-        profile.plan = None;
-        profile.plan_checked = false;
-        profile.email = None;
+    if let Some(e) = email {
+        profile.email = Some(e.to_owned());
     }
-    profile.plan_owner = Some(owner);
 }
 
 fn reject(rejected: &mut Vec<u64>, print: u64) {
@@ -437,7 +452,7 @@ fn merge_quota(summary: Option<Reading>, pools: Option<Reading>, now: i64) -> Op
 
 /// `paidTier.name` ("Google AI Pro", "Google AI Ultra"), else `currentTier.name`.
 fn plan(v: &Value) -> Option<String> {
-    ["paidTier", "currentTier"].into_iter().find_map(|k| v[k]["name"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+    ["paidTier", "currentTier"].into_iter().find_map(|k| v[k]["name"].as_str().and_then(non_empty).map(str::to_owned))
 }
 
 #[cfg(test)]
@@ -588,6 +603,17 @@ mod tests {
         let mut p = checked("Google AI Ultra", None, "a@x.com");
         adopt_account(&mut p, None, fingerprint("token-c"));
         assert_eq!(p.plan, None);
+        // Blank account names are no account: two sign-ins with "" stay apart,
+        // and a blank cached name never matches.
+        let mut p = checked("Google AI Ultra", Some(fingerprint("token-a")), "");
+        adopt_account(&mut p, Some("  "), fingerprint("token-b"));
+        assert_eq!((p.plan.as_deref(), p.plan_checked, p.email.as_deref()), (None, false, None));
+        let mut p = checked("Google AI Ultra", None, " ");
+        adopt_account(&mut p, Some(""), fingerprint("token-a"));
+        assert_eq!(p.plan, None);
+        let cached = Reading { email: Some("  ".into()), plan: Some("".into()), ..Reading::new(0) };
+        let p = Profile::from_cache(Some(&cached));
+        assert_eq!((p.email, p.plan), (None, None));
     }
 
     #[test]

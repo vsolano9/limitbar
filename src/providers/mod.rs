@@ -58,8 +58,15 @@ pub struct Profile {
 
 impl Profile {
     pub fn from_cache(r: Option<&Reading>) -> Profile {
-        Profile { email: r.and_then(|r| r.email.clone()), plan: r.and_then(|r| r.plan.clone()), ..Profile::default() }
+        let field = |f: fn(&Reading) -> Option<&str>| r.and_then(f).and_then(non_empty).map(str::to_owned);
+        Profile { email: field(|r| r.email.as_deref()), plan: field(|r| r.plan.as_deref()), ..Profile::default() }
     }
+}
+
+/// `s` trimmed, or `None` when it is empty or only whitespace.
+pub(crate) fn non_empty(s: &str) -> Option<&str> {
+    let t = s.trim();
+    (!t.is_empty()).then_some(t)
 }
 
 /// Fetches one source once. `profile` carries what earlier rounds learned.
