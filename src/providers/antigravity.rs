@@ -146,15 +146,20 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         let project = read_project_id(&cand.project_dir, &fallback_dir);
         let body = project.map_or_else(|| serde_json::json!({}), |p| serde_json::json!({ "project": p }));
 
-        let summary_resp = json_body(call("retrieveUserQuotaSummary", &body), IDLE);
+        // 401 means this sign-in is rejected: try the next one. A 403 can be
+        // specific to the summary endpoint, so `fetchAvailableModels` still gets
+        // a chance with the same sign-in before moving on.
+        let summary_raw = call("retrieveUserQuotaSummary", &body);
+        let summary_forbidden = matches!(&summary_raw, Ok(resp) if resp.status == 403);
+        let summary_resp = json_body(summary_raw, IDLE);
         let summary = match &summary_resp {
-            Err(Outcome::Idle(msg)) => {
+            Err(Outcome::Idle(msg)) if !summary_forbidden => {
                 last_idle = Some(Outcome::Idle(msg.clone()));
                 continue;
             }
             Err(Outcome::Limited(until)) => return Err(Outcome::Limited(*until)),
             Ok(v) => parse_quota_summary(v, at),
-            Err(Outcome::Failed(_) | Outcome::Fresh(_)) => None,
+            Err(Outcome::Idle(_) | Outcome::Failed(_) | Outcome::Fresh(_)) => None,
         };
 
         // Call `fetchAvailableModels` only when the summary failed, omitted the
@@ -183,6 +188,10 @@ pub fn fetch(http: &Http, dir: &Path, profile: &mut Profile) -> Result<Reading, 
         let mut r = match merge_quota(summary, pools, at) {
             Some(r) => r,
             None => match summary_resp {
+                Err(Outcome::Idle(msg)) => {
+                    last_idle = Some(Outcome::Idle(msg));
+                    continue;
+                }
                 Err(other) => return Err(other),
                 Ok(_) => return Err(Outcome::Failed("unexpected quota response from Antigravity".into())),
             },
