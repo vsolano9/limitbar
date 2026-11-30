@@ -951,9 +951,9 @@ fn main() {
             std::process::exit(probe());
         }
         if has("--version") || has("-V") {
-            println!("limitbar {}", env!("CARGO_PKG_VERSION"));
+            out!("limitbar {}", env!("CARGO_PKG_VERSION"));
         } else {
-            println!("{HELP}");
+            out!("{HELP}");
         }
         return;
     }

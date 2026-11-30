@@ -7,6 +7,7 @@
   - An HTTP 429 from either endpoint backs off the whole source until `Retry-After`, instead of publishing a partial reading as fresh.
 - **Docking from another desktop**: when Limitbar is started from a hidden or sandboxed desktop (for example by an agent tool), it now starts again on the desktop that holds the taskbar instead of running invisibly. `--exit` and a second launch find the running widget on any desktop of the session.
 - `install.ps1` stops the running copy with the new exe's `--exit` and starts the new one through the signed-in user's Explorer, falling back to a direct start on the default desktop.
+- `--version` and `--help` no longer panic when their output pipe is closed early (for example when PowerShell captures a windowed app's output), matching `--probe`.
 - Docs list Antigravity among the built-in providers, the `"auto"` sources and the default labels, and the schema names the Antigravity window keys.
 
 ## 2.4.1 - 2026-11-26
