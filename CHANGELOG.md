@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.5.1 - 2026-12-01
+
+- **Antigravity Gemini quotas restored**: the server stopped including the `Gemini Models` group (Gemini weekly `wk` and 5-hour `5h`) in `v1internal:retrieveUserQuotaSummary` for the `antigravity/<version>` user agent, so `AG` lost its weekly bar and the 5-hour bar fell back to `fetchAvailableModels`. Limitbar now identifies with the CLI's `antigravity/cli/<version>` form, as `agy` 1.5.20 does, and gets both Gemini pools from the summary again (one request per check).
+
 ## 2.5.0 - 2026-11-30
 
 - **Antigravity weekly and 5-hour quotas**: `AG` now draws the Gemini weekly pool (`wk`, window key `weekly`) above the Gemini 5-hour pool, whose tag changes from `gem` to `5h` (the window key stays `gemini` for scripts that read Limitbar's state). The Claude and GPT-OSS pools show as `3p` (5-hour) and, in the tooltip and `--probe`, `3pw` (weekly, key `partner_weekly`). Default bars are `wk`, `5h` and `3p`; `wk` and `3p` appear only when reported.

@@ -37,9 +37,12 @@ const TOKEN_FILE: &str = "antigravity-oauth-token";
 const HOST: &str = "daily-cloudcode-pa.googleapis.com";
 /// The endpoints require `antigravity` in the user agent (HTTP 403 otherwise),
 /// and `v1internal:retrieveUserQuotaSummary` omits the `Gemini Models` group
-/// (weekly + 5-hour) unless the `antigravity/<version>` token is at least
-/// `2.6.0`. Limitbar names itself and the client version whose quota it reads.
-const USER_AGENT: &str = concat!("Limitbar/", env!("CARGO_PKG_VERSION"), " antigravity/3.0.0");
+/// (weekly + 5-hour) unless the user agent carries the CLI's own
+/// `antigravity/cli/<version>` token at or above the server's floor (between
+/// `1.2.0` and `1.5.0` on 2026-12-01; `agy` 1.5.20 sends `antigravity/cli/1.5.20`).
+/// The former `antigravity/<version>` form no longer qualifies. Limitbar names
+/// itself and the client whose quota it reads.
+const USER_AGENT: &str = concat!("Limitbar/", env!("CARGO_PKG_VERSION"), " antigravity/cli/3.0.0");
 /// Requests one check may send, across every sign-in it tries.
 const REQUESTS_PER_CHECK: u8 = 2;
 const IDLE: &str = "Sign-in token expired or revoked. Showing the last values; run agy to refresh it.";
